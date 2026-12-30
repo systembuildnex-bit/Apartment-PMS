@@ -1,0 +1,6 @@
+{
+  "name": "EstateLedger ERP",
+  "description": "Multi-Building Property & Rental Management ERP with Google Sheets sync, Gmail billing notifications, Google Apps Script backup, and Excel/CSV/PDF exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
