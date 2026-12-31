@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -16,6 +17,7 @@ import { ArrowRight, Download, FileSpreadsheet, Plus } from 'lucide-react';
 import { ErpDatabase, Language, NavSection, UserRole } from '../../types/erp';
 import { currentMonthKey, formatBDT, formatDate, formatMonthLabel } from '../../utils/format';
 import { tr } from '../../i18n/translations';
+import { OccupancyByBuildingChart } from '../OccupancyByBuildingChart';
 
 interface DashboardViewProps {
   db: ErpDatabase;
@@ -28,6 +30,37 @@ interface DashboardViewProps {
 
 const OCCUPANCY_COLORS = ['#0F766E', '#0F2342', '#D97706', '#94A3B8', '#CBD5E1'];
 
+interface OccupancyDonutTooltipProps {
+  active?: boolean;
+  payload?: Array<{
+    name?: string;
+    value?: number;
+    payload?: { name: string; value: number; color: string; pct: number };
+  }>;
+  totalUnits: number;
+}
+
+function OccupancyDonutTooltip({ active, payload, totalUnits }: OccupancyDonutTooltipProps) {
+  if (!active || !payload?.length) return null;
+  const item = payload[0]?.payload;
+  if (!item) return null;
+
+  return (
+    <div className="occupancy-tooltip-in rounded-xl border border-slate-200/90 bg-white/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-sm">
+      <div className="flex items-center gap-2 font-semibold text-slate-900">
+        <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: item.color }} />
+        <span>{item.name}</span>
+      </div>
+      <div className="mt-1.5 flex items-baseline justify-between gap-5 font-mono tabular-nums">
+        <span className="font-semibold text-slate-900">{item.value} units</span>
+        <span className="text-[11px] font-semibold text-[#0F2342]">
+          {totalUnits > 0 ? `${item.pct}%` : '0%'}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export function DashboardView({
   db,
   lang,
@@ -36,6 +69,7 @@ export function DashboardView({
   onNavigate,
   onExportExcel,
 }: DashboardViewProps) {
+  const [activeSliceIdx, setActiveSliceIdx] = useState<number | null>(null);
   const sym = db.settings.currencySymbol;
   const activeMonth = currentMonthKey();
 
@@ -107,7 +141,13 @@ export function DashboardView({
     { name: 'Reserved', value: units.filter((u) => u.status === 'Reserved').length },
     { name: 'Maintenance', value: units.filter((u) => u.status === 'Under Maintenance').length },
     { name: 'Inactive', value: units.filter((u) => u.status === 'Inactive').length },
-  ].filter((d) => d.value > 0);
+  ]
+    .filter((d) => d.value > 0)
+    .map((d, idx) => ({
+      ...d,
+      color: OCCUPANCY_COLORS[idx % OCCUPANCY_COLORS.length],
+      pct: units.length > 0 ? Math.round((d.value / units.length) * 100) : 0,
+    }));
 
   const pendingApprovals = db.expenses.filter((e) => bFilter(e.buildingId) && e.approvalStatus === 'Pending').length;
   const openTickets = db.maintenance.filter((m) => bFilter(m.buildingId) && m.status !== 'Closed' && m.status !== 'Resolved').length;
@@ -211,36 +251,98 @@ export function DashboardView({
           </div>
         </div>
 
-        <div className="xl:col-span-4 rounded-xl border border-slate-200 bg-white p-5">
+        <div className="occupancy-card-enter xl:col-span-4 rounded-xl border border-slate-200 bg-white p-5">
           <div className="mb-4 flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-900">{tr(lang, 'occupancyBreakdown')}</h2>
             <span className="text-xs text-slate-500 tabular-nums">{units.length} units</span>
           </div>
-          <div className="h-52 w-full">
+          <div className="relative h-52 w-full">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
-                <Pie data={occupancySeries} dataKey="value" nameKey="name" innerRadius={50} outerRadius={80} paddingAngle={2}>
+                <Pie
+                  data={occupancySeries}
+                  dataKey="value"
+                  nameKey="name"
+                  innerRadius={54}
+                  outerRadius={82}
+                  paddingAngle={2.5}
+                  startAngle={90}
+                  endAngle={-270}
+                  isAnimationActive={true}
+                  animationBegin={80}
+                  animationDuration={720}
+                  animationEasing="ease-out"
+                  onMouseEnter={(_, idx) => setActiveSliceIdx(idx)}
+                  onMouseLeave={() => setActiveSliceIdx(null)}
+                >
                   {occupancySeries.map((entry, idx) => (
-                    <Cell key={entry.name} fill={OCCUPANCY_COLORS[idx % OCCUPANCY_COLORS.length]} />
+                    <Cell
+                      key={entry.name}
+                      fill={entry.color}
+                      fillOpacity={activeSliceIdx === null || activeSliceIdx === idx ? 1 : 0.35}
+                      stroke={activeSliceIdx === idx ? '#FFFFFF' : 'transparent'}
+                      strokeWidth={activeSliceIdx === idx ? 2 : 0}
+                      style={{ transition: 'fill-opacity 180ms ease, transform 180ms ease', cursor: 'pointer' }}
+                    />
                   ))}
                 </Pie>
-                <Tooltip />
+                <Tooltip
+                  content={<OccupancyDonutTooltip totalUnits={units.length} />}
+                  wrapperStyle={{
+                    outline: 'none',
+                    pointerEvents: 'none',
+                    zIndex: 30,
+                    transition: 'transform 160ms cubic-bezier(0.16, 1, 0.3, 1)',
+                  }}
+                />
               </PieChart>
             </ResponsiveContainer>
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+              <span className="font-mono text-xl font-semibold tracking-tight text-slate-900 tabular-nums transition-all duration-150">
+                {activeSliceIdx !== null && occupancySeries[activeSliceIdx]
+                  ? `${occupancySeries[activeSliceIdx].pct}%`
+                  : units.length}
+              </span>
+              <span className="text-[11px] font-medium text-slate-500">
+                {activeSliceIdx !== null && occupancySeries[activeSliceIdx]
+                  ? occupancySeries[activeSliceIdx].name
+                  : 'Total units'}
+              </span>
+            </div>
           </div>
-          <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-slate-600">
-            {occupancySeries.map((item, idx) => (
-              <div key={item.name} className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: OCCUPANCY_COLORS[idx % OCCUPANCY_COLORS.length] }} />
-                  {item.name}
-                </span>
-                <span className="font-mono font-medium text-slate-900 tabular-nums">{item.value}</span>
-              </div>
-            ))}
+          <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-slate-600">
+            {occupancySeries.map((item, idx) => {
+              const isHighlighted = activeSliceIdx === idx;
+              const isDimmed = activeSliceIdx !== null && activeSliceIdx !== idx;
+              return (
+                <div
+                  key={item.name}
+                  onMouseEnter={() => setActiveSliceIdx(idx)}
+                  onMouseLeave={() => setActiveSliceIdx(null)}
+                  className={`flex cursor-pointer items-center justify-between rounded-md px-1.5 py-1 transition-all duration-150 ${
+                    isHighlighted
+                      ? 'bg-slate-50 ring-1 ring-slate-200'
+                      : isDimmed
+                        ? 'opacity-50'
+                        : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: item.color }} />
+                    {item.name}
+                  </span>
+                  <span className="font-mono font-medium text-slate-900 tabular-nums">
+                    {item.value}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
+
+      {/* Building-by-Building Occupancy Comparison */}
+      <OccupancyByBuildingChart buildings={buildings} units={units} lang={lang} />
 
       {/* Charts Row 2 */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">

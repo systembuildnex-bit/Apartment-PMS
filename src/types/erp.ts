@@ -1,4 +1,14 @@
-export type UserRole = 'owner' | 'manager' | 'caretaker' | 'accountant' | 'tenant';
+export type UserRole =
+  | 'super_admin'
+  | 'function_admin'
+  | 'manager'
+  | 'caretaker'
+  | 'accountant'
+  | 'tenant';
+
+export function isAdminRole(role: UserRole): boolean {
+  return role === 'super_admin' || role === 'function_admin';
+}
 
 export type Language = 'en' | 'bn';
 
@@ -169,6 +179,19 @@ export interface Tenant {
   division: string;
   familyMembers: FamilyMember[];
   active: boolean;
+  escalationPercent?: number;
+  escalationHistory?: RentEscalationRecord[];
+}
+
+export interface RentEscalationRecord {
+  id: string;
+  effectiveDate: string;
+  previousRent: number;
+  newRent: number;
+  percent: number;
+  previousAgreementEnd: string;
+  newAgreementEnd: string;
+  note?: string;
 }
 
 export interface RentInvoice {
@@ -341,6 +364,27 @@ export interface BankAccount {
   balance: number;
 }
 
+export interface FundTransfer {
+  id: string;
+  date: string;
+  fromAccountId: string;
+  toAccountId: string;
+  amount: number;
+  reference: string;
+  memo: string;
+  createdBy: string;
+}
+
+export interface RoleAssignment {
+  id: string;
+  email: string;
+  name: string;
+  role: UserRole;
+  buildingId?: string; // Required lock for manager / caretaker
+  tenantId?: string; // Required lock for tenant
+  active: boolean;
+}
+
 export interface AuditLog {
   id: string;
   timestamp: string;
@@ -349,6 +393,19 @@ export interface AuditLog {
   action: string;
   module: string;
   details: string;
+}
+
+export type WhatsAppTemplateCategory = 'rent_notice' | 'receipt' | 'maintenance_update';
+
+export interface WhatsAppTemplate {
+  id: string;
+  category: WhatsAppTemplateCategory;
+  name: string;
+  metaTemplateName?: string;
+  languageCode: string;
+  body: string;
+  isDefault: boolean;
+  updatedAt: string;
 }
 
 export interface SystemSettings {
@@ -368,9 +425,11 @@ export interface SystemSettings {
   emailEnabled: boolean;
   whatsappEnabled: boolean;
   whatsappPhoneId: string;
+  whatsappTemplates?: WhatsAppTemplate[];
   googleSheetId: string;
   googleSheetUrl: string;
   appsScriptUrl: string;
+  autoSyncEnabled: boolean;
   lastSheetSync?: string;
   lastBackupAt?: string;
   twoFactorEnabled: boolean;
@@ -391,6 +450,8 @@ export interface ErpDatabase {
   notifications: NotificationLog[];
   documents: DocumentRecord[];
   accounts: BankAccount[];
+  transfers: FundTransfer[];
+  roleAssignments: RoleAssignment[];
   auditLogs: AuditLog[];
   settings: SystemSettings;
 }
@@ -408,5 +469,6 @@ export type NavSection =
   | 'accounting'
   | 'documents'
   | 'sheets_backup'
+  | 'users'
   | 'settings'
   | 'tenant_portal';

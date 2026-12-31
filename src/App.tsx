@@ -1,13 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import { CheckCircle2, AlertCircle, X } from 'lucide-react';
 import {
   AuditLog,
+  BankAccount,
   Building,
   DocumentRecord,
   Employee,
   ErpDatabase,
   Expense,
+  FundTransfer,
   Language,
   MaintenanceRequest,
   MaintenanceStatus,
@@ -15,22 +17,44 @@ import {
   NotificationLog,
   Payment,
   PaymentMethod,
+  RentEscalationRecord,
   RentInvoice,
+  RoleAssignment,
+  SalaryRecord,
   SystemSettings,
   Tenant,
   Unit,
   UserRole,
   UtilityBill,
+  isAdminRole,
 } from './types/erp';
 import { createSeedDatabase } from './data/seedData';
 import { googleSignIn, initAuth, logout } from './services/auth';
 import {
+  AuthAccount,
+  AuthStatus,
+  exchangeGoogleAccessToken,
+  fetchAuthStatus,
+  fetchPendingRegistrationsCount,
+  loginWithPassword,
+  logoutServerSession,
+  registerTenantAccount,
+  setupSuperAdmin,
+} from './services/userAccounts';
+import {
   createErpSpreadsheet,
+  ERP_SHEET_TABS,
   restoreDatabaseFromSheet,
   SheetsAuthError,
   syncDatabaseToSheet,
 } from './services/googleSheets';
 import { GmailAuthError, sendGmailMessage, wrapBrandedEmailHtml } from './services/gmail';
+import { fetchWhatsAppStatus, sendWhatsAppCloudMessage } from './services/whatsapp';
+import {
+  getActiveWhatsAppTemplate,
+  renderWhatsAppTemplate,
+  resolveWhatsAppTemplates,
+} from './utils/whatsappTemplates';
 import {
   pullBackupFromAppsScript,
   pushBackupToAppsScript,
@@ -49,7 +73,15 @@ import { SignedOutScreen } from './components/SignedOutScreen';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { ConfirmDialogState, ConfirmModal } from './components/ConfirmModal';
-import { BdPoliceFormModal, MoneyReceiptModal } from './components/PrintDocuments';
+import {
+  BdPoliceFormModal,
+  MoneyReceiptModal,
+  RentalAgreementModal,
+  RentInvoiceModal,
+  SalaryPayslipModal,
+  SecurityDepositStatementModal,
+} from './components/PrintDocuments';
+import { BulkEmailItem, BulkEmailModal, BulkEmailProgress } from './components/BulkEmailModal';
 import { DashboardView } from './components/modules/DashboardView';
 import { BuildingsView } from './components/modules/BuildingsView';
 import { TenantsView } from './components/modules/TenantsView';
@@ -63,8 +95,47 @@ import { DocumentsNotificationsView } from './components/modules/DocumentsNotifi
 import { SheetsBackupView } from './components/modules/SheetsBackupView';
 import { SettingsView } from './components/modules/SettingsView';
 import { TenantPortalView } from './components/modules/TenantPortalView';
+import { UsersAccessView } from './components/modules/UsersAccessView';
 
 const STORAGE_KEY = 'estateledger_erp_db_v1';
+
+function migrateLegacyRole(role: string): UserRole {
+  if (role === 'owner') return 'super_admin';
+  if (
+    role === 'super_admin' ||
+    role === 'function_admin' ||
+    role === 'manager' ||
+    role === 'caretaker' ||
+    role === 'accountant' ||
+    role === 'tenant'
+  ) {
+    return role;
+  }
+  return 'super_admin';
+}
+
+function normalizeDatabase(raw: ErpDatabase): ErpDatabase {
+  const seed = createSeedDatabase();
+  return {
+    ...seed,
+    ...raw,
+    transfers: Array.isArray(raw.transfers) ? raw.transfers : [],
+    roleAssignments: (Array.isArray(raw.roleAssignments) ? raw.roleAssignments : seed.roleAssignments).map((ra) => ({
+      ...ra,
+      role: migrateLegacyRole(ra.role as string),
+    })),
+    auditLogs: (Array.isArray(raw.auditLogs) ? raw.auditLogs : []).map((log) => ({
+      ...log,
+      role: migrateLegacyRole(log.role as string),
+    })),
+    settings: {
+      ...seed.settings,
+      ...(raw.settings || {}),
+      autoSyncEnabled: Boolean(raw.settings?.autoSyncEnabled),
+      whatsappTemplates: resolveWhatsAppTemplates(raw.settings?.whatsappTemplates),
+    },
+  };
+}
 
 function loadInitialDatabase(): ErpDatabase {
   try {
@@ -72,7 +143,7 @@ function loadInitialDatabase(): ErpDatabase {
     if (raw) {
       const parsed = JSON.parse(raw) as ErpDatabase;
       if (parsed && Array.isArray(parsed.buildings) && Array.isArray(parsed.units)) {
-        return parsed;
+        return normalizeDatabase(parsed);
       }
     }
   } catch {
@@ -81,9 +152,20 @@ function loadInitialDatabase(): ErpDatabase {
   return createSeedDatabase();
 }
 
+function computeSyncPayloadHash(data: ErpDatabase): string {
+  const { lastSheetSync: _ignored, ...restSettings } = data.settings;
+  return JSON.stringify({
+    ...data,
+    settings: restSettings,
+    auditLogs: data.auditLogs.length,
+  });
+}
+
 export default function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [serverAccount, setServerAccount] = useState<AuthAccount | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -91,15 +173,29 @@ export default function App() {
 
   const [db, setDb] = useState<ErpDatabase>(() => loadInitialDatabase());
   const [section, setSection] = useState<NavSection>('dashboard');
-  const [role, setRole] = useState<UserRole>('owner');
+  const [role, setRole] = useState<UserRole>('super_admin');
+  const [roleLocked, setRoleLocked] = useState(false);
+  const [lockedTenantId, setLockedTenantId] = useState<string | undefined>(undefined);
   const [selectedBuildingId, setSelectedBuildingId] = useState<string>('ALL');
   const [mobileOpen, setMobileOpen] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
+  const [autoSyncStatus, setAutoSyncStatus] = useState<'idle' | 'syncing' | 'error'>('idle');
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [toast, setToast] = useState<{ message: string; tone: 'success' | 'error' } | null>(null);
 
   const [receiptPayment, setReceiptPayment] = useState<Payment | null>(null);
+  const [invoicePreview, setInvoicePreview] = useState<RentInvoice | null>(null);
+  const [payslipSalary, setPayslipSalary] = useState<SalaryRecord | null>(null);
   const [policeTenant, setPoliceTenant] = useState<Tenant | null>(null);
+  const [agreementTenant, setAgreementTenant] = useState<Tenant | null>(null);
+  const [depositStatementTenant, setDepositStatementTenant] = useState<Tenant | null>(null);
+  const [bulkEmail, setBulkEmail] = useState<BulkEmailProgress | null>(null);
+  const [waConfigured, setWaConfigured] = useState(false);
+  const [pendingRegistrationsCount, setPendingRegistrationsCount] = useState(0);
+
+  const lastSyncedHashRef = useRef<string>('');
+  const serverAccountRef = useRef<AuthAccount | null>(null);
+  serverAccountRef.current = serverAccount;
 
   const notify = (message: string, tone: 'success' | 'error' = 'success') => {
     setToast({ message, tone });
@@ -120,7 +216,158 @@ export default function App() {
     }
   }, [db]);
 
+  // Enforce strict server-verified RBAC role & building/tenant locks (falls back to email roleAssignments).
   useEffect(() => {
+    if (serverAccount) {
+      if (serverAccount.role === 'super_admin') {
+        setRoleLocked(false);
+        setLockedTenantId(undefined);
+        return;
+      }
+      setRoleLocked(true);
+      setRole(serverAccount.role);
+      if ((serverAccount.role === 'manager' || serverAccount.role === 'caretaker') && serverAccount.buildingId) {
+        setSelectedBuildingId(serverAccount.buildingId);
+        if (section === 'tenant_portal' || section === 'settings' || section === 'users') {
+          setSection('dashboard');
+        }
+        setLockedTenantId(undefined);
+      } else if (serverAccount.role === 'tenant') {
+        setLockedTenantId(serverAccount.tenantId);
+        setSection('tenant_portal');
+      } else {
+        setLockedTenantId(undefined);
+        if (serverAccount.role === 'accountant' && (section === 'settings' || section === 'users')) {
+          setSection('dashboard');
+        }
+        setSelectedBuildingId('ALL');
+      }
+      return;
+    }
+
+    const email = user?.email?.trim().toLowerCase();
+    if (!email) {
+      setRoleLocked(false);
+      setLockedTenantId(undefined);
+      return;
+    }
+    const matched = (db.roleAssignments || []).find(
+      (ra) => ra.active && ra.email.trim().toLowerCase() === email
+    );
+    if (!matched || matched.role === 'super_admin') {
+      setRoleLocked(false);
+      setLockedTenantId(undefined);
+      return;
+    }
+    setRoleLocked(true);
+    setRole(matched.role);
+    if ((matched.role === 'manager' || matched.role === 'caretaker') && matched.buildingId) {
+      setSelectedBuildingId(matched.buildingId);
+      if (section === 'tenant_portal' || section === 'settings' || section === 'users') setSection('dashboard');
+      setLockedTenantId(undefined);
+    } else if (matched.role === 'tenant') {
+      setLockedTenantId(matched.tenantId);
+      setSection('tenant_portal');
+    } else {
+      setLockedTenantId(undefined);
+      setSelectedBuildingId('ALL');
+    }
+  }, [serverAccount, user?.email, db.roleAssignments]);
+
+  // Debounced automatic sync to Google Sheets when enabled & connected.
+  useEffect(() => {
+    if (!db.settings.autoSyncEnabled || !db.settings.googleSheetId || !token || syncBusy) {
+      return;
+    }
+    const currentHash = computeSyncPayloadHash(db);
+    if (!lastSyncedHashRef.current) {
+      lastSyncedHashRef.current = currentHash;
+      return;
+    }
+    if (currentHash === lastSyncedHashRef.current) return;
+
+    const timer = setTimeout(async () => {
+      setAutoSyncStatus('syncing');
+      try {
+        const result = await syncDatabaseToSheet(token, db.settings.googleSheetId, db);
+        lastSyncedHashRef.current = currentHash;
+        setAutoSyncStatus('idle');
+        setDb((prev) => ({
+          ...prev,
+          settings: { ...prev.settings, lastSheetSync: result.syncedAt },
+        }));
+      } catch (err) {
+        setAutoSyncStatus('error');
+        if (err instanceof SheetsAuthError) {
+          setDb((prev) => ({
+            ...prev,
+            settings: { ...prev.settings, autoSyncEnabled: false },
+          }));
+          notify('Google Sheets auto-sync paused: please sign in again to refresh access.', 'error');
+        } else {
+          notify(
+            err instanceof Error ? `Auto-sync failed: ${err.message}` : 'Google Sheets auto-sync failed.',
+            'error'
+          );
+        }
+      }
+    }, 2500);
+
+    return () => clearTimeout(timer);
+  }, [db, token, syncBusy]);
+
+  const refreshAuthStatus = async () => {
+    try {
+      const status = await fetchAuthStatus();
+      setAuthStatus(status);
+    } catch {
+      setAuthStatus({ superAdminConfigured: false, envOverride: false, requiresSetup: false });
+    }
+  };
+
+  useEffect(() => {
+    if (!serverAccount) {
+      setWaConfigured(false);
+      return;
+    }
+    let active = true;
+    fetchWhatsAppStatus(db.settings.whatsappPhoneId)
+      .then((res) => {
+        if (active) setWaConfigured(res.configured);
+      })
+      .catch(() => {
+        if (active) setWaConfigured(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [serverAccount, db.settings.whatsappPhoneId]);
+
+  useEffect(() => {
+    if (!serverAccount || serverAccount.role !== 'super_admin') {
+      setPendingRegistrationsCount(0);
+      return;
+    }
+    let active = true;
+    const loadCount = () => {
+      fetchPendingRegistrationsCount()
+        .then((count) => {
+          if (active) setPendingRegistrationsCount(count);
+        })
+        .catch(() => {
+          // Silently ignore transient count refresh errors
+        });
+    };
+    loadCount();
+    const interval = setInterval(loadCount, 30_000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [serverAccount]);
+
+  useEffect(() => {
+    refreshAuthStatus();
     const unsub = initAuth(
       (signedInUser, accessToken) => {
         setUser(signedInUser);
@@ -131,12 +378,40 @@ export default function App() {
       () => {
         setUser(null);
         setToken(null);
-        setNeedsAuth(true);
+        setNeedsAuth((prev) => (serverAccountRef.current ? false : prev || true));
         setIsCheckingAuth(false);
       }
     );
     return unsub;
   }, []);
+
+  const applyAuthenticatedAccount = (acct: AuthAccount) => {
+    serverAccountRef.current = acct;
+    setServerAccount(acct);
+    setRole(acct.role);
+    setRoleLocked(acct.role !== 'super_admin');
+    if (acct.role === 'tenant') {
+      setLockedTenantId(acct.tenantId);
+      setSection('tenant_portal');
+    } else if ((acct.role === 'manager' || acct.role === 'caretaker') && acct.buildingId) {
+      setSelectedBuildingId(acct.buildingId);
+      setLockedTenantId(undefined);
+      setSection('dashboard');
+    } else {
+      setLockedTenantId(undefined);
+      setSelectedBuildingId('ALL');
+      setSection('dashboard');
+    }
+    setNeedsAuth(false);
+    setDb((prev) => ({
+      ...prev,
+      settings: {
+        ...prev.settings,
+        ownerEmail: prev.settings.ownerEmail || acct.email,
+        ownerName: prev.settings.ownerName || acct.name,
+      },
+    }));
+  };
 
   const handleLogin = async () => {
     setIsLoggingIn(true);
@@ -146,17 +421,14 @@ export default function App() {
       if (result) {
         setUser(result.user);
         setToken(result.accessToken);
-        setNeedsAuth(false);
-        if (result.user.email) {
-          setDb((prev) => ({
-            ...prev,
-            settings: {
-              ...prev.settings,
-              ownerEmail: prev.settings.ownerEmail || result.user.email || '',
-              ownerName: prev.settings.ownerName || result.user.displayName || 'Owner',
-            },
-          }));
+        try {
+          const bridged = await exchangeGoogleAccessToken(result.accessToken);
+          applyAuthenticatedAccount(bridged.user);
+        } catch (err) {
+          setAuthNotice(err instanceof Error ? err.message : 'Unable to establish account session.');
+          setNeedsAuth(false);
         }
+        await refreshAuthStatus();
       }
     } catch {
       setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
@@ -165,11 +437,50 @@ export default function App() {
     }
   };
 
+  const handlePasswordLogin = async (email: string, password: string) => {
+    setAuthNotice(null);
+    const res = await loginWithPassword(email, password);
+    applyAuthenticatedAccount(res.user);
+    notify(`Signed in as ${res.user.name} (${res.user.role.replace('_', ' ')}).`);
+  };
+
+  const handleSetupSuperAdmin = async (payload: { name: string; email: string; password: string }) => {
+    setAuthNotice(null);
+    const res = await setupSuperAdmin(payload);
+    applyAuthenticatedAccount(res.user);
+    await refreshAuthStatus();
+    notify('System Administrator (Super Admin) account created.');
+  };
+
+  const handleRegisterTenant = async (payload: {
+    name: string;
+    email: string;
+    phone: string;
+    nidNumber: string;
+    requestedUnit?: string;
+    requestedMoveInDate?: string;
+    registrationNotes?: string;
+    password: string;
+  }) => {
+    setAuthNotice(null);
+    return registerTenantAccount(payload);
+  };
+
   const handleSignOut = async () => {
-    await logout();
+    await logoutServerSession();
+    try {
+      await logout();
+    } catch {
+      // Ignore Firebase sign-out error for password-only sessions
+    }
     setUser(null);
     setToken(null);
+    serverAccountRef.current = null;
+    setServerAccount(null);
+    setRoleLocked(false);
+    setLockedTenantId(undefined);
     setNeedsAuth(true);
+    await refreshAuthStatus();
   };
 
   const requireAuthReentry = (msg: string) => {
@@ -192,6 +503,7 @@ export default function App() {
   };
 
   const handleRoleChange = (nextRole: UserRole) => {
+    if (roleLocked) return;
     setRole(nextRole);
     if (nextRole === 'tenant') {
       setSection('tenant_portal');
@@ -201,7 +513,7 @@ export default function App() {
     if ((nextRole === 'manager' || nextRole === 'caretaker') && selectedBuildingId === 'ALL' && db.buildings[0]) {
       setSelectedBuildingId(db.buildings[0].id);
       notify(`Scoped to ${db.buildings[0].name} for ${nextRole} view.`);
-    } else if (nextRole === 'owner' || nextRole === 'accountant') {
+    } else if (isAdminRole(nextRole) || nextRole === 'accountant') {
       setSelectedBuildingId('ALL');
     }
   };
@@ -336,6 +648,63 @@ export default function App() {
     });
   };
 
+  const handleRenewTenant = (
+    tenantId: string,
+    payload: {
+      newRent: number;
+      newServiceCharge: number;
+      percent: number;
+      effectiveDate: string;
+      newAgreementEnd: string;
+      note: string;
+    }
+  ) => {
+    const target = db.tenants.find((t) => t.id === tenantId);
+    if (!target) return;
+    const record: RentEscalationRecord = {
+      id: generateId('ESC'),
+      effectiveDate: payload.effectiveDate,
+      previousRent: target.monthlyRent,
+      newRent: payload.newRent,
+      percent: payload.percent,
+      previousAgreementEnd: target.agreementEnd,
+      newAgreementEnd: payload.newAgreementEnd,
+      note: payload.note || undefined,
+    };
+    setDb((prev) => ({
+      ...prev,
+      tenants: prev.tenants.map((t) =>
+        t.id === tenantId
+          ? {
+              ...t,
+              monthlyRent: payload.newRent,
+              serviceCharge: payload.newServiceCharge,
+              agreementEnd: payload.newAgreementEnd,
+              escalationPercent: payload.percent,
+              escalationHistory: [record, ...(t.escalationHistory || [])],
+            }
+          : t
+      ),
+      units: prev.units.map((u) =>
+        u.id === target.unitId
+          ? {
+              ...u,
+              monthlyRent: payload.newRent,
+              serviceCharge: payload.newServiceCharge,
+              agreementExpiry: payload.newAgreementEnd,
+            }
+          : u
+      ),
+      auditLogs: appendAudit(
+        prev,
+        'Rent Escalated & Renewed',
+        'Tenants',
+        `${target.fullNameEn}: ${formatBDT(target.monthlyRent, prev.settings.currencySymbol)} → ${formatBDT(payload.newRent, prev.settings.currencySymbol)} (+${payload.percent}%)`
+      ),
+    }));
+    notify(`Renewed ${target.fullNameEn} agreement at ${formatBDT(payload.newRent, db.settings.currencySymbol)}/mo.`);
+  };
+
   // Billing & Payments
   const handleGenerateMonthlyInvoices = (month: string) => {
     const existingKeys = new Set(db.invoices.filter((i) => i.month === month).map((i) => `${i.tenantId}_${i.month}`));
@@ -412,9 +781,9 @@ export default function App() {
       method: data.method,
       reference: data.reference,
       purpose: data.purpose,
-      receivedBy: user?.displayName || db.settings.ownerName,
-      verifiedBy: role === 'owner' || role === 'accountant' ? user?.displayName || db.settings.ownerName : undefined,
-      status: role === 'owner' || role === 'accountant' ? 'Verified' : 'Pending Verification',
+      receivedBy: serverAccount?.name || user?.displayName || db.settings.ownerName,
+      verifiedBy: isAdminRole(role) || role === 'accountant' ? serverAccount?.name || user?.displayName || db.settings.ownerName : undefined,
+      status: isAdminRole(role) || role === 'accountant' ? 'Verified' : 'Pending Verification',
     };
 
     setDb((prev) => {
@@ -590,6 +959,390 @@ export default function App() {
     });
   };
 
+  const sendAndLogWhatsApp = async (params: {
+    phone: string;
+    recipientName: string;
+    subject: string;
+    body: string;
+    buildingId?: string;
+    relatedRef?: string;
+  }): Promise<boolean> => {
+    try {
+      const res = await sendWhatsAppCloudMessage({
+        to: params.phone,
+        message: params.body,
+        phoneNumberId: db.settings.whatsappPhoneId || undefined,
+      });
+      const log: NotificationLog = {
+        id: generateId('NOT'),
+        channel: 'WhatsApp',
+        recipientName: params.recipientName,
+        recipientAddress: `+${res.to}`,
+        subject: params.subject,
+        body: params.body.slice(0, 260),
+        status: 'Sent',
+        sentAt: res.sentAt,
+        buildingId: params.buildingId,
+        relatedRef: params.relatedRef || res.messageId,
+      };
+      setDb((prev) => ({
+        ...prev,
+        notifications: [log, ...prev.notifications],
+        auditLogs: appendAudit(
+          prev,
+          'Send WhatsApp',
+          'Notifications',
+          `Sent "${params.subject}" to ${params.recipientName} (+${res.to})`
+        ),
+      }));
+      notify(`WhatsApp sent to ${params.recipientName}.`);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'WhatsApp delivery failed.';
+      const log: NotificationLog = {
+        id: generateId('NOT'),
+        channel: 'WhatsApp',
+        recipientName: params.recipientName,
+        recipientAddress: params.phone,
+        subject: params.subject,
+        body: msg.slice(0, 260),
+        status: 'Failed',
+        sentAt: new Date().toISOString(),
+        buildingId: params.buildingId,
+        relatedRef: params.relatedRef,
+      };
+      setDb((prev) => ({
+        ...prev,
+        notifications: [log, ...prev.notifications],
+      }));
+      notify(msg, 'error');
+      return false;
+    }
+  };
+
+  const handleSendInvoiceWhatsApp = (inv: RentInvoice) => {
+    const t = db.tenants.find((x) => x.id === inv.tenantId);
+    const b = db.buildings.find((x) => x.id === inv.buildingId);
+    const u = db.units.find((x) => x.id === inv.unitId);
+    if (!t?.phone) {
+      notify('Tenant does not have a mobile number on file.', 'error');
+      return;
+    }
+    const sym = db.settings.currencySymbol;
+    const due = Math.max(0, inv.totalAmount - inv.paidAmount);
+    const tpl = getActiveWhatsAppTemplate(db.settings.whatsappTemplates, 'rent_notice');
+    const body = renderWhatsAppTemplate(tpl.body, {
+      companyName: db.settings.companyName,
+      tenantName: t.fullNameEn,
+      buildingName: b?.name || '',
+      unitNumber: u?.unitNumber || '',
+      invoiceNumber: inv.invoiceNumber,
+      month: formatMonthLabel(inv.month),
+      totalAmount: formatBDT(inv.totalAmount, sym),
+      paidAmount: formatBDT(inv.paidAmount, sym),
+      balanceDue: formatBDT(due, sym),
+      dueDate: formatDate(inv.dueDate, db.settings.dateFormat),
+    });
+    void sendAndLogWhatsApp({
+      phone: t.phone,
+      recipientName: t.fullNameEn,
+      subject: `Rent Reminder ${inv.invoiceNumber} (${formatMonthLabel(inv.month)})`,
+      body,
+      buildingId: inv.buildingId,
+      relatedRef: inv.invoiceNumber,
+    });
+  };
+
+  const handleSendReceiptWhatsApp = (p: Payment) => {
+    const t = db.tenants.find((x) => x.id === p.tenantId);
+    const b = db.buildings.find((x) => x.id === p.buildingId);
+    const u = db.units.find((x) => x.id === p.unitId);
+    if (!t?.phone) {
+      notify('Tenant does not have a mobile number on file.', 'error');
+      return;
+    }
+    const sym = db.settings.currencySymbol;
+    const tpl = getActiveWhatsAppTemplate(db.settings.whatsappTemplates, 'receipt');
+    const body = renderWhatsAppTemplate(tpl.body, {
+      companyName: db.settings.companyName,
+      tenantName: t.fullNameEn,
+      buildingName: b?.name || '',
+      unitNumber: u?.unitNumber || '',
+      receiptNumber: p.receiptNumber,
+      month: formatMonthLabel(p.month),
+      amountPaid: formatBDT(p.amount, sym),
+      method: p.method,
+      reference: p.reference || '—',
+      remainingBalance: formatBDT(p.remainingBalance, sym),
+    });
+    void sendAndLogWhatsApp({
+      phone: t.phone,
+      recipientName: t.fullNameEn,
+      subject: `Money Receipt ${p.receiptNumber} — Payment Confirmed`,
+      body,
+      buildingId: p.buildingId,
+      relatedRef: p.receiptNumber,
+    });
+  };
+
+  const handleSendMaintenanceWhatsApp = (m: MaintenanceRequest) => {
+    const t = db.tenants.find((x) => x.id === m.tenantId);
+    const b = db.buildings.find((x) => x.id === m.buildingId);
+    const u = db.units.find((x) => x.id === m.unitId);
+    if (!t?.phone) {
+      notify('Tenant does not have a mobile number on file.', 'error');
+      return;
+    }
+    const tpl = getActiveWhatsAppTemplate(db.settings.whatsappTemplates, 'maintenance_update');
+    const body = renderWhatsAppTemplate(tpl.body, {
+      companyName: db.settings.companyName,
+      tenantName: t.fullNameEn,
+      buildingName: b?.name || '',
+      unitNumber: u?.unitNumber || '',
+      ticketNumber: m.ticketNumber,
+      issueTitle: m.title,
+      category: m.category,
+      status: m.status,
+      assignedTo: m.assignedTo,
+      updatedAt: formatDate(m.updatedAt, db.settings.dateFormat),
+    });
+    void sendAndLogWhatsApp({
+      phone: t.phone,
+      recipientName: t.fullNameEn,
+      subject: `Maintenance Update ${m.ticketNumber} (${m.status})`,
+      body,
+      buildingId: m.buildingId,
+      relatedRef: m.ticketNumber,
+    });
+  };
+
+  const handleBulkSendWhatsAppReminders = (invoices: RentInvoice[]) => {
+    if (!waConfigured) {
+      notify(
+        'Configure WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID in Settings → Secrets to send bulk WhatsApp reminders.',
+        'error'
+      );
+      return;
+    }
+    const valid = invoices.filter((inv) => {
+      const t = db.tenants.find((x) => x.id === inv.tenantId);
+      return Boolean(t?.phone);
+    });
+    if (!valid.length) {
+      notify('None of the selected invoices have a tenant mobile number.', 'error');
+      return;
+    }
+    const tpl = getActiveWhatsAppTemplate(db.settings.whatsappTemplates, 'rent_notice');
+    setConfirmDialog({
+      open: true,
+      title: `Send ${valid.length} WhatsApp Reminder(s)?`,
+      description: `This will send instant payment reminders using template "${tpl.name}" to ${valid.length} tenant mobile number(s).`,
+      confirmLabel: 'Send WhatsApp Reminders',
+      onConfirm: async () => {
+        setSyncBusy(true);
+        let sentCount = 0;
+        try {
+          for (const inv of valid) {
+            const t = db.tenants.find((x) => x.id === inv.tenantId)!;
+            const b = db.buildings.find((x) => x.id === inv.buildingId);
+            const u = db.units.find((x) => x.id === inv.unitId);
+            const sym = db.settings.currencySymbol;
+            const due = Math.max(0, inv.totalAmount - inv.paidAmount);
+            const body = renderWhatsAppTemplate(tpl.body, {
+              companyName: db.settings.companyName,
+              tenantName: t.fullNameEn,
+              buildingName: b?.name || '',
+              unitNumber: u?.unitNumber || '',
+              invoiceNumber: inv.invoiceNumber,
+              month: formatMonthLabel(inv.month),
+              totalAmount: formatBDT(inv.totalAmount, sym),
+              paidAmount: formatBDT(inv.paidAmount, sym),
+              balanceDue: formatBDT(due, sym),
+              dueDate: formatDate(inv.dueDate, db.settings.dateFormat),
+            });
+            const ok = await sendAndLogWhatsApp({
+              phone: t.phone,
+              recipientName: t.fullNameEn,
+              subject: `Due Reminder ${inv.invoiceNumber} (${formatMonthLabel(inv.month)})`,
+              body,
+              buildingId: inv.buildingId,
+              relatedRef: inv.invoiceNumber,
+            });
+            if (ok) sentCount += 1;
+          }
+          notify(`Delivered ${sentCount} of ${valid.length} WhatsApp reminder(s).`);
+        } finally {
+          setSyncBusy(false);
+          setConfirmDialog(null);
+        }
+      },
+    });
+  };
+
+  // Bulk Gmail dispatch with explicit confirmation preview & sequential progress tracking
+  const openBulkEmailQueue = (title: string, items: BulkEmailItem[], skippedCount: number) => {
+    if (!token) {
+      requireAuthReentry('Please sign in with Google again to send bulk emails via Gmail.');
+      return;
+    }
+    if (!items.length) {
+      notify('No selected records have a valid tenant email address.', 'error');
+      return;
+    }
+    if (skippedCount > 0) {
+      notify(`Skipped ${skippedCount} item(s) without an email address.`);
+    }
+    setBulkEmail({
+      open: true,
+      title,
+      items,
+      running: false,
+      sentCount: 0,
+      failed: [],
+      done: false,
+    });
+  };
+
+  const buildInvoiceEmailItem = (inv: RentInvoice, isReminder: boolean): BulkEmailItem | null => {
+    const t = db.tenants.find((x) => x.id === inv.tenantId);
+    const b = db.buildings.find((x) => x.id === inv.buildingId);
+    const u = db.units.find((x) => x.id === inv.unitId);
+    if (!t?.email) return null;
+    const sym = db.settings.currencySymbol;
+    const due = Math.max(0, inv.totalAmount - inv.paidAmount);
+    const subject = isReminder
+      ? `Rent Payment Reminder: ${inv.invoiceNumber} — ${formatBDT(due, sym)} Due`
+      : `Rent Invoice ${inv.invoiceNumber} — ${formatMonthLabel(inv.month)}`;
+    const htmlBody = `
+      <p>Dear <strong>${t.fullNameEn}</strong>,</p>
+      <p>${
+        isReminder
+          ? `This is a friendly reminder regarding your outstanding balance for <strong>${b?.name || ''} (Unit ${u?.unitNumber || ''})</strong>.`
+          : `Your monthly rent invoice for <strong>${b?.name || ''} (Unit ${u?.unitNumber || ''})</strong> is ready:`
+      }</p>
+      <table style="width:100%; border-collapse:collapse; margin:16px 0; font-size:13px;">
+        <tr><td style="padding:6px 0; border-bottom:1px solid #e2e8f0;">Invoice Number</td><td style="text-align:right; font-weight:600; border-bottom:1px solid #e2e8f0;">${inv.invoiceNumber}</td></tr>
+        <tr><td style="padding:6px 0; border-bottom:1px solid #e2e8f0;">Billing Month</td><td style="text-align:right; border-bottom:1px solid #e2e8f0;">${formatMonthLabel(inv.month)}</td></tr>
+        <tr><td style="padding:6px 0; border-bottom:1px solid #e2e8f0;">Total Amount</td><td style="text-align:right; border-bottom:1px solid #e2e8f0;">${formatBDT(inv.totalAmount, sym)}</td></tr>
+        <tr><td style="padding:6px 0; border-bottom:1px solid #e2e8f0;">Paid Amount</td><td style="text-align:right; border-bottom:1px solid #e2e8f0;">${formatBDT(inv.paidAmount, sym)}</td></tr>
+        <tr><td style="padding:8px 0; font-weight:700;">Balance Due</td><td style="text-align:right; font-weight:700; color:#0f766e;">${formatBDT(due, sym)}</td></tr>
+      </table>
+      <p>Due date: <strong>${formatDate(inv.dueDate, db.settings.dateFormat)}</strong>. Accepted methods: Bank Transfer, bKash, Nagad, Rocket, Cheque, or Cash.</p>`;
+    return {
+      key: inv.id,
+      to: t.email,
+      recipientName: t.fullNameEn,
+      subject,
+      summary: `Balance due: ${formatBDT(due, sym)} · Due ${formatDate(inv.dueDate, db.settings.dateFormat)}`,
+      htmlBody,
+      buildingId: inv.buildingId,
+      relatedRef: inv.invoiceNumber,
+    };
+  };
+
+  const handleBulkEmailInvoices = (invoices: RentInvoice[]) => {
+    const items = invoices
+      .map((inv) => buildInvoiceEmailItem(inv, false))
+      .filter((x): x is BulkEmailItem => x !== null);
+    openBulkEmailQueue('Send Bulk Rent Invoices via Gmail', items, invoices.length - items.length);
+  };
+
+  const handleBulkSendReminders = (invoices: RentInvoice[]) => {
+    const items = invoices
+      .map((inv) => buildInvoiceEmailItem(inv, true))
+      .filter((x): x is BulkEmailItem => x !== null);
+    openBulkEmailQueue('Send Bulk Payment Reminders via Gmail', items, invoices.length - items.length);
+  };
+
+  const handleBulkEmailReceipts = (payments: Payment[]) => {
+    const sym = db.settings.currencySymbol;
+    const items: BulkEmailItem[] = [];
+    for (const p of payments) {
+      const t = db.tenants.find((x) => x.id === p.tenantId);
+      const b = db.buildings.find((x) => x.id === p.buildingId);
+      const u = db.units.find((x) => x.id === p.unitId);
+      if (!t?.email) continue;
+      items.push({
+        key: p.id,
+        to: t.email,
+        recipientName: t.fullNameEn,
+        subject: `Money Receipt ${p.receiptNumber} — Payment Confirmed`,
+        summary: `Received ${formatBDT(p.amount, sym)} via ${p.method} · Remaining ${formatBDT(p.remainingBalance, sym)}`,
+        buildingId: p.buildingId,
+        relatedRef: p.receiptNumber,
+        htmlBody: `
+          <p>Dear <strong>${t.fullNameEn}</strong>,</p>
+          <p>Thank you. We have received your payment for <strong>${b?.name || ''} (Unit ${u?.unitNumber || ''})</strong>.</p>
+          <table style="width:100%; border-collapse:collapse; margin:16px 0; font-size:13px;">
+            <tr><td style="padding:6px 0; border-bottom:1px solid #e2e8f0;">Receipt Number</td><td style="text-align:right; font-weight:600; border-bottom:1px solid #e2e8f0;">${p.receiptNumber}</td></tr>
+            <tr><td style="padding:6px 0; border-bottom:1px solid #e2e8f0;">Amount Received</td><td style="text-align:right; font-weight:700; color:#0f766e; border-bottom:1px solid #e2e8f0;">${formatBDT(p.amount, sym)}</td></tr>
+            <tr><td style="padding:6px 0; border-bottom:1px solid #e2e8f0;">Method</td><td style="text-align:right; border-bottom:1px solid #e2e8f0;">${p.method} (${p.reference || '—'})</td></tr>
+            <tr><td style="padding:8px 0; font-weight:600;">Remaining Balance</td><td style="text-align:right; font-weight:600;">${formatBDT(p.remainingBalance, sym)}</td></tr>
+          </table>`,
+      });
+    }
+    openBulkEmailQueue('Send Bulk Money Receipts via Gmail', items, payments.length - items.length);
+  };
+
+  const runBulkEmailDispatch = async () => {
+    if (!bulkEmail || !token) return;
+    setBulkEmail((prev) => (prev ? { ...prev, running: true, sentCount: 0, failed: [], done: false } : prev));
+    const logs: NotificationLog[] = [];
+    const failed: { to: string; name: string; error: string }[] = [];
+    let sentCount = 0;
+
+    for (const item of bulkEmail.items) {
+      setBulkEmail((prev) => (prev ? { ...prev, currentRecipient: `${item.recipientName} (${item.to})` } : prev));
+      try {
+        const wrapped = wrapBrandedEmailHtml(
+          db.settings.companyName,
+          item.subject,
+          item.htmlBody,
+          `${db.settings.ownerName} · ${db.settings.ownerPhone} · ${db.settings.ownerAddress}`
+        );
+        await sendGmailMessage(token, { to: item.to, subject: item.subject, htmlBody: wrapped });
+        sentCount += 1;
+        logs.push({
+          id: generateId('NTF'),
+          channel: 'Email',
+          recipientName: item.recipientName,
+          recipientAddress: item.to,
+          subject: item.subject,
+          body: item.summary,
+          status: 'Sent',
+          sentAt: new Date().toISOString(),
+          buildingId: item.buildingId,
+          relatedRef: item.relatedRef,
+        });
+      } catch (err) {
+        if (err instanceof GmailAuthError) {
+          setBulkEmail(null);
+          requireAuthReentry(err.message);
+          return;
+        }
+        failed.push({
+          to: item.to,
+          name: item.recipientName,
+          error: err instanceof Error ? err.message : 'Send failed',
+        });
+      }
+      setBulkEmail((prev) => (prev ? { ...prev, sentCount, failed: [...failed] } : prev));
+    }
+
+    setDb((prev) => ({
+      ...prev,
+      notifications: [...logs, ...prev.notifications],
+      auditLogs: appendAudit(
+        prev,
+        'Bulk Email Sent',
+        'Notifications',
+        `${bulkEmail.title}: ${sentCount} sent, ${failed.length} failed`
+      ),
+    }));
+    setBulkEmail((prev) => (prev ? { ...prev, running: false, done: true, currentRecipient: undefined } : prev));
+    notify(`Bulk dispatch complete: ${sentCount} sent${failed.length ? `, ${failed.length} failed` : ''}.`);
+  };
+
   // Utilities, Staff, Salaries, Expenses, Maintenance, Documents
   const handleSaveUtility = (bill: UtilityBill) => {
     setDb((prev) => ({
@@ -714,6 +1467,98 @@ export default function App() {
     notify(`Added document record: ${doc.title}.`);
   };
 
+  // Bank Accounts & Internal Fund Transfers
+  const handleSaveAccount = (acc: BankAccount, isNew: boolean) => {
+    setDb((prev) => ({
+      ...prev,
+      accounts: isNew ? [...prev.accounts, acc] : prev.accounts.map((a) => (a.id === acc.id ? acc : a)),
+      auditLogs: appendAudit(prev, isNew ? 'Account Added' : 'Account Updated', 'Accounting', acc.accountName),
+    }));
+    notify(isNew ? `Added account ${acc.accountName}.` : `Updated account ${acc.accountName}.`);
+  };
+
+  const handleDeleteAccount = (id: string) => {
+    const target = db.accounts.find((a) => a.id === id);
+    if (!target) return;
+    setConfirmDialog({
+      open: true,
+      title: `Delete account "${target.accountName}"?`,
+      description: 'Remove this account from your chart of accounts. Existing journal entries will keep their reference.',
+      confirmLabel: 'Delete Account',
+      tone: 'danger',
+      onConfirm: () => {
+        setDb((prev) => ({
+          ...prev,
+          accounts: prev.accounts.filter((a) => a.id !== id),
+          auditLogs: appendAudit(prev, 'Account Deleted', 'Accounting', target.accountName),
+        }));
+        setConfirmDialog(null);
+        notify(`Deleted account ${target.accountName}.`);
+      },
+    });
+  };
+
+  const handleTransferFunds = (payload: Omit<FundTransfer, 'id' | 'createdBy'>) => {
+    const fromAcc = db.accounts.find((a) => a.id === payload.fromAccountId);
+    const toAcc = db.accounts.find((a) => a.id === payload.toAccountId);
+    if (!fromAcc || !toAcc) return;
+    const transfer: FundTransfer = {
+      ...payload,
+      id: generateId('TRF'),
+      createdBy: user?.displayName || db.settings.ownerName,
+    };
+    setDb((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) => {
+        if (a.id === payload.fromAccountId) return { ...a, balance: a.balance - payload.amount };
+        if (a.id === payload.toAccountId) return { ...a, balance: a.balance + payload.amount };
+        return a;
+      }),
+      transfers: [transfer, ...(prev.transfers || [])],
+      auditLogs: appendAudit(
+        prev,
+        'Fund Transfer',
+        'Accounting',
+        `${formatBDT(payload.amount, prev.settings.currencySymbol)}: ${fromAcc.accountName} → ${toAcc.accountName}`
+      ),
+    }));
+    notify(`Transferred ${formatBDT(payload.amount, db.settings.currencySymbol)} to ${toAcc.accountName}.`);
+  };
+
+  // Email-based Role Assignments CRUD
+  const handleSaveRoleAssignment = (ra: RoleAssignment, isNew: boolean) => {
+    setDb((prev) => {
+      const list = prev.roleAssignments || [];
+      return {
+        ...prev,
+        roleAssignments: isNew ? [ra, ...list] : list.map((x) => (x.id === ra.id ? ra : x)),
+        auditLogs: appendAudit(prev, isNew ? 'Role Assigned' : 'Role Updated', 'Settings', `${ra.email} → ${ra.role}`),
+      };
+    });
+    notify(`Saved role assignment for ${ra.email}.`);
+  };
+
+  const handleDeleteRoleAssignment = (id: string) => {
+    const target = (db.roleAssignments || []).find((x) => x.id === id);
+    if (!target) return;
+    setConfirmDialog({
+      open: true,
+      title: `Remove role assignment for ${target.email}?`,
+      description: 'This email will no longer be locked to that role or building scope.',
+      confirmLabel: 'Remove Assignment',
+      tone: 'danger',
+      onConfirm: () => {
+        setDb((prev) => ({
+          ...prev,
+          roleAssignments: (prev.roleAssignments || []).filter((x) => x.id !== id),
+          auditLogs: appendAudit(prev, 'Role Assignment Removed', 'Settings', target.email),
+        }));
+        setConfirmDialog(null);
+        notify(`Removed role assignment for ${target.email}.`);
+      },
+    });
+  };
+
   // Real Google Sheets API actions (with explicit ConfirmModal for mutations)
   const handleCreateWorkbook = async () => {
     if (!token) return requireAuthReentry('Please sign in with Google again to create a workbook.');
@@ -745,13 +1590,15 @@ export default function App() {
     setConfirmDialog({
       open: true,
       title: 'Overwrite Google Sheet tabs with current ERP data?',
-      description: 'All 17 EstateLedger tabs inside the connected spreadsheet will be refreshed with your latest buildings, tenants, billing, salaries, expenses, and backup snapshot.',
+      description: `All ${ERP_SHEET_TABS.length} EstateLedger tabs inside the connected spreadsheet will be refreshed with your latest buildings, tenants, billing, salaries, expenses, transfers, role assignments, and backup snapshot.`,
       details: [`Spreadsheet ID: ${db.settings.googleSheetId}`, `Buildings: ${db.buildings.length} · Tenants: ${db.tenants.length} · Invoices: ${db.invoices.length}`],
       confirmLabel: 'Sync & Overwrite',
       onConfirm: async () => {
         setSyncBusy(true);
         try {
           const result = await syncDatabaseToSheet(token, db.settings.googleSheetId, db);
+          lastSyncedHashRef.current = computeSyncPayloadHash(db);
+          setAutoSyncStatus('idle');
           setDb((prev) => ({
             ...prev,
             settings: { ...prev.settings, lastSheetSync: result.syncedAt },
@@ -781,7 +1628,8 @@ export default function App() {
       onConfirm: async () => {
         setSyncBusy(true);
         try {
-          const restored = await restoreDatabaseFromSheet(token, db.settings.googleSheetId);
+          const restored = normalizeDatabase(await restoreDatabaseFromSheet(token, db.settings.googleSheetId));
+          lastSyncedHashRef.current = computeSyncPayloadHash(restored);
           setDb(restored);
           notify('Restored ERP database from Google Sheets snapshot.');
         } catch (err) {
@@ -911,7 +1759,17 @@ export default function App() {
   }
 
   if (needsAuth) {
-    return <SignedOutScreen onSignIn={handleLogin} isSigningIn={isLoggingIn} notice={authNotice} />;
+    return (
+      <SignedOutScreen
+        authStatus={authStatus}
+        onGoogleSignIn={handleLogin}
+        onPasswordLogin={handlePasswordLogin}
+        onSetupSuperAdmin={handleSetupSuperAdmin}
+        onRegisterTenant={handleRegisterTenant}
+        isSigningIn={isLoggingIn}
+        notice={authNotice}
+      />
+    );
   }
 
   const lang = db.settings.language;
@@ -924,6 +1782,7 @@ export default function App() {
         lang={lang}
         companyName={db.settings.companyName}
         mobileOpen={mobileOpen}
+        pendingRegistrationsCount={serverAccount?.role === 'super_admin' ? pendingRegistrationsCount : 0}
         onSelect={setSection}
         onCloseMobile={() => setMobileOpen(false)}
       />
@@ -933,12 +1792,18 @@ export default function App() {
           section={section}
           lang={lang}
           role={role}
+          roleLocked={roleLocked}
+          autoSyncEnabled={Boolean(db.settings.autoSyncEnabled && db.settings.googleSheetId)}
+          autoSyncStatus={autoSyncStatus}
           buildings={db.buildings}
           selectedBuildingId={selectedBuildingId}
-          userEmail={user?.email || ''}
-          userName={user?.displayName || db.settings.ownerName}
+          userEmail={serverAccount?.email || user?.email || ''}
+          userName={serverAccount?.name || user?.displayName || db.settings.ownerName}
           onOpenMobile={() => setMobileOpen(true)}
-          onChangeBuilding={setSelectedBuildingId}
+          onChangeBuilding={(id) => {
+            if (roleLocked && (role === 'manager' || role === 'caretaker')) return;
+            setSelectedBuildingId(id);
+          }}
           onChangeRole={handleRoleChange}
           onToggleLanguage={handleLanguageChange}
           onSignOut={handleSignOut}
@@ -974,9 +1839,12 @@ export default function App() {
             <TenantsView
               db={db}
               selectedBuildingId={selectedBuildingId}
+              pendingRegistrationsCount={serverAccount?.role === 'super_admin' ? pendingRegistrationsCount : 0}
+              onOpenApprovals={() => setSection('users')}
               onSaveTenant={handleSaveTenant}
               onDeleteTenant={handleDeleteTenant}
               onOpenPoliceForm={(t) => setPoliceTenant(t)}
+              onRenewTenant={handleRenewTenant}
             />
           )}
           {section === 'billing' && (
@@ -984,20 +1852,30 @@ export default function App() {
               db={db}
               role={role}
               selectedBuildingId={selectedBuildingId}
+              waConfigured={waConfigured}
               onGenerateMonthlyInvoices={handleGenerateMonthlyInvoices}
               onRecordPayment={handleRecordPayment}
               onVerifyPayment={handleVerifyPayment}
               onOpenReceipt={(p) => setReceiptPayment(p)}
+              onOpenInvoice={(inv) => setInvoicePreview(inv)}
               onSendInvoiceEmail={handleSendInvoiceEmail}
               onSendReceiptEmail={handleSendReceiptEmail}
+              onSendInvoiceWhatsApp={handleSendInvoiceWhatsApp}
+              onSendReceiptWhatsApp={handleSendReceiptWhatsApp}
+              onBulkEmailInvoices={handleBulkEmailInvoices}
+              onBulkEmailReceipts={handleBulkEmailReceipts}
             />
           )}
           {section === 'dues' && (
             <DuesView
               db={db}
               selectedBuildingId={selectedBuildingId}
+              waConfigured={waConfigured}
               onApplyLateFee={handleApplyLateFee}
               onSendReminderEmail={handleSendInvoiceEmail}
+              onBulkSendReminders={handleBulkSendReminders}
+              onSendReminderWhatsApp={handleSendInvoiceWhatsApp}
+              onBulkSendWhatsAppReminders={handleBulkSendWhatsAppReminders}
             />
           )}
           {section === 'utilities' && (
@@ -1015,6 +1893,7 @@ export default function App() {
               onSaveEmployee={handleSaveEmployee}
               onGenerateSalaries={handleGenerateSalaries}
               onPaySalary={handlePaySalary}
+              onOpenPayslip={(s) => setPayslipSalary(s)}
             />
           )}
           {section === 'expenses' && (
@@ -1030,8 +1909,10 @@ export default function App() {
             <MaintenanceView
               db={db}
               selectedBuildingId={selectedBuildingId}
+              waConfigured={waConfigured}
               onSaveTicket={handleSaveTicket}
               onUpdateTicketStatus={handleUpdateTicketStatus}
+              onSendMaintenanceWhatsApp={handleSendMaintenanceWhatsApp}
             />
           )}
           {section === 'accounting' && (
@@ -1042,12 +1923,16 @@ export default function App() {
                 exportFullExcelWorkbook(db);
                 notify('Exported EstateLedger Excel workbook (.xlsx).');
               }}
+              onSaveAccount={handleSaveAccount}
+              onDeleteAccount={handleDeleteAccount}
+              onTransferFunds={handleTransferFunds}
             />
           )}
           {section === 'documents' && (
             <DocumentsNotificationsView
               db={db}
               selectedBuildingId={selectedBuildingId}
+              waConfigured={waConfigured}
               onSaveDocument={handleSaveDocument}
               onSendCustomEmail={(to, subject, body, recipientName) =>
                 queueEmailWithConfirmation({
@@ -1058,12 +1943,21 @@ export default function App() {
                   htmlBody: `<p>${body.replace(/\n/g, '<br/>')}</p>`,
                 })
               }
+              onSendCustomWhatsApp={(phone, subject, body, recipientName) => {
+                void sendAndLogWhatsApp({
+                  phone,
+                  recipientName,
+                  subject,
+                  body: `${subject}\n\n${body}`,
+                });
+              }}
             />
           )}
           {section === 'sheets_backup' && (
             <SheetsBackupView
               db={db}
               syncBusy={syncBusy}
+              autoSyncStatus={autoSyncStatus}
               onUpdateSettings={updateSettings}
               onCreateWorkbook={handleCreateWorkbook}
               onSyncToSheets={handleSyncToSheets}
@@ -1071,8 +1965,24 @@ export default function App() {
               onTestAppsScript={handleTestAppsScript}
               onPushAppsScriptBackup={handlePushAppsScriptBackup}
               onPullAppsScriptBackup={handlePullAppsScriptBackup}
-              onImportJsonBackup={handleImportJsonBackup}
+              onImportJsonBackup={(next) => handleImportJsonBackup(normalizeDatabase(next))}
               onNotify={notify}
+            />
+          )}
+          {section === 'users' && isAdminRole(role) && (
+            <UsersAccessView
+              db={db}
+              currentUser={serverAccount}
+              activeRole={role}
+              onNotify={notify}
+              onSaveTenant={handleSaveTenant}
+              onPendingCountChange={setPendingRegistrationsCount}
+              onRecordApprovalAudit={(action, details) => {
+                setDb((prev) => ({
+                  ...prev,
+                  auditLogs: appendAudit(prev, action, 'Users & Access', details),
+                }));
+              }}
             />
           )}
           {section === 'settings' && (
@@ -1087,13 +1997,18 @@ export default function App() {
                 notify('System settings saved.');
               }}
               onResetDemoData={handleResetDemoData}
+              onSaveRoleAssignment={handleSaveRoleAssignment}
+              onDeleteRoleAssignment={handleDeleteRoleAssignment}
             />
           )}
           {section === 'tenant_portal' && (
             <TenantPortalView
               db={db}
+              lockedTenantId={lockedTenantId}
               onOpenReceipt={(p) => setReceiptPayment(p)}
               onOpenPoliceForm={(t) => setPoliceTenant(t)}
+              onOpenAgreement={(t) => setAgreementTenant(t)}
+              onOpenDepositStatement={(t) => setDepositStatementTenant(t)}
               onSubmitProof={(invoiceId, amount, method, reference) =>
                 handleRecordPayment({
                   invoiceId,
@@ -1116,8 +2031,30 @@ export default function App() {
         building={db.buildings.find((b) => b.id === receiptPayment?.buildingId)}
         unit={db.units.find((u) => u.id === receiptPayment?.unitId)}
         settings={db.settings}
+        waConfigured={waConfigured}
         onClose={() => setReceiptPayment(null)}
         onSendEmail={handleSendReceiptEmail}
+        onSendWhatsApp={handleSendReceiptWhatsApp}
+      />
+
+      <RentInvoiceModal
+        invoice={invoicePreview}
+        tenant={db.tenants.find((t) => t.id === invoicePreview?.tenantId)}
+        building={db.buildings.find((b) => b.id === invoicePreview?.buildingId)}
+        unit={db.units.find((u) => u.id === invoicePreview?.unitId)}
+        settings={db.settings}
+        waConfigured={waConfigured}
+        onClose={() => setInvoicePreview(null)}
+        onSendEmail={handleSendInvoiceEmail}
+        onSendWhatsApp={handleSendInvoiceWhatsApp}
+      />
+
+      <SalaryPayslipModal
+        salary={payslipSalary}
+        employee={db.employees.find((e) => e.id === payslipSalary?.employeeId)}
+        building={db.buildings.find((b) => b.id === payslipSalary?.buildingId)}
+        settings={db.settings}
+        onClose={() => setPayslipSalary(null)}
       />
 
       <BdPoliceFormModal
@@ -1126,6 +2063,36 @@ export default function App() {
         unit={db.units.find((u) => u.id === policeTenant?.unitId)}
         settings={db.settings}
         onClose={() => setPoliceTenant(null)}
+      />
+
+      <RentalAgreementModal
+        tenant={agreementTenant}
+        building={db.buildings.find((b) => b.id === agreementTenant?.buildingId)}
+        unit={db.units.find((u) => u.id === agreementTenant?.unitId)}
+        agreementDoc={db.documents.find(
+          (d) =>
+            d.tenantId === agreementTenant?.id &&
+            d.category === 'Rental Agreement' &&
+            d.accessLevel === 'Tenant & Management'
+        )}
+        settings={db.settings}
+        onClose={() => setAgreementTenant(null)}
+      />
+
+      <SecurityDepositStatementModal
+        tenant={depositStatementTenant}
+        building={db.buildings.find((b) => b.id === depositStatementTenant?.buildingId)}
+        unit={db.units.find((u) => u.id === depositStatementTenant?.unitId)}
+        invoices={db.invoices.filter((i) => i.tenantId === depositStatementTenant?.id)}
+        payments={db.payments.filter((p) => p.tenantId === depositStatementTenant?.id)}
+        settings={db.settings}
+        onClose={() => setDepositStatementTenant(null)}
+      />
+
+      <BulkEmailModal
+        state={bulkEmail}
+        onConfirmStart={runBulkEmailDispatch}
+        onClose={() => setBulkEmail(null)}
       />
 
       <ConfirmModal dialog={confirmDialog} busy={syncBusy} onClose={() => setConfirmDialog(null)} />

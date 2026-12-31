@@ -1,15 +1,46 @@
-import { useState } from 'react';
-import { Download, FileText, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  BookOpen,
+  ChevronDown,
+  Clock,
+  Download,
+  FileText,
+  Pencil,
+  Plus,
+  Printer,
+  Search,
+  Trash2,
+  TrendingUp,
+  X,
+} from 'lucide-react';
 import { ErpDatabase, FamilyMember, Tenant } from '../../types/erp';
-import { exportCsvTable } from '../../services/exporters';
-import { formatBDT, formatDate, generateId, todayISO } from '../../utils/format';
+import {
+  exportPaymentLedgerCsv,
+  exportTenantDirectoryCsv,
+  TenantDirectoryPdfModal,
+  TenantPaymentLedgerPdfModal,
+} from '../TenantReportsModals';
+import { daysUntil, formatBDT, formatDate, generateId, todayISO } from '../../utils/format';
 
 interface TenantsViewProps {
   db: ErpDatabase;
   selectedBuildingId: string;
+  pendingRegistrationsCount?: number;
+  onOpenApprovals?: () => void;
   onSaveTenant: (tenant: Tenant, isNew: boolean) => void;
   onDeleteTenant: (id: string) => void;
   onOpenPoliceForm: (tenant: Tenant) => void;
+  onRenewTenant: (
+    tenantId: string,
+    payload: {
+      newRent: number;
+      newServiceCharge: number;
+      percent: number;
+      effectiveDate: string;
+      newAgreementEnd: string;
+      note: string;
+    }
+  ) => void;
 }
 
 function emptyTenant(defaultBuildingId: string, defaultUnitId: string): Tenant {
@@ -55,13 +86,57 @@ function emptyTenant(defaultBuildingId: string, defaultUnitId: string): Tenant {
 export function TenantsView({
   db,
   selectedBuildingId,
+  pendingRegistrationsCount = 0,
+  onOpenApprovals,
   onSaveTenant,
   onDeleteTenant,
   onOpenPoliceForm,
+  onRenewTenant,
 }: TenantsViewProps) {
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<Tenant | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [renewTarget, setRenewTarget] = useState<Tenant | null>(null);
+  const [renewPercent, setRenewPercent] = useState(5);
+  const [renewNewRent, setRenewNewRent] = useState(0);
+  const [renewServiceCharge, setRenewServiceCharge] = useState(0);
+  const [renewEffectiveDate, setRenewEffectiveDate] = useState(todayISO());
+  const [renewEndDate, setRenewEndDate] = useState('');
+  const [renewNote, setRenewNote] = useState('');
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [directoryPdfOpen, setDirectoryPdfOpen] = useState(false);
+  const [ledgerModalState, setLedgerModalState] = useState<{ open: boolean; tenantId: string }>({
+    open: false,
+    tenantId: 'ALL',
+  });
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [exportMenuOpen]);
+
+  const openRenew = (t: Tenant) => {
+    const pct = t.escalationPercent ?? 5;
+    const baseEnd = t.agreementEnd ? new Date(t.agreementEnd) : new Date();
+    if (!Number.isNaN(baseEnd.getTime())) {
+      baseEnd.setFullYear(baseEnd.getFullYear() + 1);
+    }
+    const nextEnd = !Number.isNaN(baseEnd.getTime()) ? baseEnd.toISOString().slice(0, 10) : '';
+    setRenewTarget(t);
+    setRenewPercent(pct);
+    setRenewNewRent(Math.round(t.monthlyRent * (1 + pct / 100)));
+    setRenewServiceCharge(t.serviceCharge);
+    setRenewEffectiveDate(todayISO());
+    setRenewEndDate(nextEnd);
+    setRenewNote('');
+  };
 
   const sym = db.settings.currencySymbol;
   const filtered = db.tenants.filter((t) => {
@@ -76,6 +151,10 @@ export function TenantsView({
       t.email.toLowerCase().includes(q)
     );
   });
+
+  const selectedBuilding = db.buildings.find((b) => b.id === selectedBuildingId);
+  const scopeLabel =
+    selectedBuildingId !== 'ALL' && selectedBuilding ? selectedBuilding.name : 'All Buildings';
 
   const openNew = () => {
     const bld = selectedBuildingId !== 'ALL' ? selectedBuildingId : db.buildings[0]?.id || '';
@@ -105,6 +184,23 @@ export function TenantsView({
 
   return (
     <div className="space-y-5">
+      {pendingRegistrationsCount > 0 && onOpenApprovals && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          <div className="flex items-center gap-2 font-medium">
+            <Clock className="h-4 w-4 text-amber-600" />
+            <span>
+              {pendingRegistrationsCount} new tenant registration{pendingRegistrationsCount === 1 ? '' : 's'} awaiting System Administrator approval.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenApprovals}
+            className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+          >
+            Review &amp; Approve
+          </button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="relative w-full max-w-sm">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
@@ -116,13 +212,74 @@ export function TenantsView({
           />
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => exportCsvTable(filtered, 'tenants')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Download className="h-3.5 w-3.5" /> Export CSV
-          </button>
+          <div className="relative" ref={exportMenuRef}>
+            <button
+              type="button"
+              onClick={() => setExportMenuOpen((prev) => !prev)}
+              aria-expanded={exportMenuOpen}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" /> Export Reports <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            </button>
+            {exportMenuOpen && (
+              <div className="absolute right-0 z-30 mt-2 w-64 rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
+                <div className="px-2.5 py-1.5 text-[11px] font-medium text-slate-400">
+                  Scope: {scopeLabel} ({filtered.length} tenant{filtered.length === 1 ? '' : 's'})
+                </div>
+                <div className="mt-1 space-y-1">
+                  <div className="px-2.5 pt-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Tenant Directory
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      setDirectoryPdfOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Printer className="h-3.5 w-3.5 text-[#0F2342]" /> Directory — Print / PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      exportTenantDirectoryCsv(filtered, db, scopeLabel);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Download className="h-3.5 w-3.5 text-teal-700" /> Directory — Download CSV
+                  </button>
+                </div>
+                <div className="my-1.5 border-t border-slate-100" />
+                <div className="space-y-1">
+                  <div className="px-2.5 pt-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Payment Ledger
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      setLedgerModalState({ open: true, tenantId: 'ALL' });
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Printer className="h-3.5 w-3.5 text-[#0F2342]" /> Payment Ledger — Print / PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      exportPaymentLedgerCsv(filtered, db, scopeLabel);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <Download className="h-3.5 w-3.5 text-teal-700" /> Payment Ledger — Download CSV
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={openNew}
@@ -168,6 +325,21 @@ export function TenantsView({
                     <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">
                       <div>{formatDate(t.agreementStart, db.settings.dateFormat)}</div>
                       <div className="text-slate-400">to {formatDate(t.agreementEnd, db.settings.dateFormat)}</div>
+                      {(() => {
+                        const dl = daysUntil(t.agreementEnd);
+                        if (dl !== null && dl < 0) {
+                          return <div className="mt-0.5 font-medium text-red-700">Expired ({Math.abs(dl)}d ago)</div>;
+                        }
+                        if (dl !== null && dl <= 60) {
+                          return <div className="mt-0.5 font-medium text-amber-700">Renews in {dl}d</div>;
+                        }
+                        return null;
+                      })()}
+                      {(t.escalationHistory?.length ?? 0) > 0 && (
+                        <div className="mt-0.5 text-[11px] text-teal-700">
+                          {t.escalationHistory!.length} escalation(s) · {t.escalationPercent ?? 5}%/yr
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono font-medium tabular-nums">
                       {formatBDT(t.monthlyRent, sym)}
@@ -181,6 +353,22 @@ export function TenantsView({
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setLedgerModalState({ open: true, tenantId: t.id })}
+                          title="Export Tenant Payment Ledger (PDF / CSV)"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <BookOpen className="h-3.5 w-3.5 text-teal-700" /> Ledger
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openRenew(t)}
+                          title="Renew & Escalate Rent"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <TrendingUp className="h-3.5 w-3.5 text-[#0F2342]" /> Renew
+                        </button>
                         <button
                           type="button"
                           onClick={() => onOpenPoliceForm(t)}
@@ -515,6 +703,18 @@ export function TenantsView({
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
                 </label>
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-slate-700">Annual Escalation %</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0}
+                    max={50}
+                    value={editing.escalationPercent ?? 5}
+                    onChange={(e) => setEditing({ ...editing, escalationPercent: Number(e.target.value) })}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  />
+                </label>
                 <label className="flex items-center gap-2 pt-5 text-xs font-medium text-slate-700">
                   <input
                     type="checkbox"
@@ -628,6 +828,200 @@ export function TenantsView({
             </form>
           </div>
         </div>
+      )}
+
+      {/* Rent Escalation & Agreement Renewal Modal */}
+      {renewTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Renew Agreement &amp; Escalate Rent
+                </h3>
+                <p className="text-xs text-slate-500">{renewTarget.fullNameEn}</p>
+              </div>
+              <button type="button" onClick={() => setRenewTarget(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form
+              className="overflow-y-auto p-6 space-y-5 text-sm"
+              onSubmit={(e) => {
+                e.preventDefault();
+                onRenewTenant(renewTarget.id, {
+                  newRent: renewNewRent,
+                  newServiceCharge: renewServiceCharge,
+                  percent: renewPercent,
+                  effectiveDate: renewEffectiveDate,
+                  newAgreementEnd: renewEndDate,
+                  note: renewNote.trim(),
+                });
+                setRenewTarget(null);
+              }}
+            >
+              <div className="grid grid-cols-2 gap-4 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs">
+                <div>
+                  <div className="text-slate-500">Current Monthly Rent</div>
+                  <div className="mt-0.5 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                    {formatBDT(renewTarget.monthlyRent, sym)}
+                  </div>
+                  <div className="text-slate-500">Service: {formatBDT(renewTarget.serviceCharge, sym)}</div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Current Agreement End</div>
+                  <div className="mt-0.5 font-mono text-base font-semibold text-slate-900 tabular-nums">
+                    {formatDate(renewTarget.agreementEnd, db.settings.dateFormat)}
+                  </div>
+                  <div className="text-slate-500">
+                    Delta: <span className="font-semibold text-teal-700">+{formatBDT(renewNewRent - renewTarget.monthlyRent, sym)}</span> / mo
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-slate-700">Escalation Percent (%)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0}
+                    max={50}
+                    value={renewPercent}
+                    onChange={(e) => {
+                      const pct = Number(e.target.value);
+                      setRenewPercent(pct);
+                      setRenewNewRent(Math.round(renewTarget.monthlyRent * (1 + pct / 100)));
+                    }}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-slate-700">New Monthly Rent ({sym}) *</span>
+                  <input
+                    required
+                    type="number"
+                    min={0}
+                    value={renewNewRent}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setRenewNewRent(val);
+                      if (renewTarget.monthlyRent > 0) {
+                        setRenewPercent(Number((((val - renewTarget.monthlyRent) / renewTarget.monthlyRent) * 100).toFixed(2)));
+                      }
+                    }}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-slate-700">Service Charge ({sym})</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={renewServiceCharge}
+                    onChange={(e) => setRenewServiceCharge(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-slate-700">Effective Date *</span>
+                  <input
+                    required
+                    type="date"
+                    value={renewEffectiveDate}
+                    onChange={(e) => setRenewEffectiveDate(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-xs font-medium text-slate-700">New Agreement End Date *</span>
+                  <input
+                    required
+                    type="date"
+                    value={renewEndDate}
+                    onChange={(e) => setRenewEndDate(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-xs font-medium text-slate-700">Renewal Note / Clause</span>
+                  <input
+                    value={renewNote}
+                    onChange={(e) => setRenewNote(e.target.value)}
+                    placeholder="e.g., Standard annual lease renewal signed on stamp paper"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </label>
+              </div>
+
+              {(renewTarget.escalationHistory?.length ?? 0) > 0 && (
+                <div className="space-y-2 border-t border-slate-200 pt-4">
+                  <div className="text-xs font-semibold text-slate-800">Escalation History</div>
+                  <div className="overflow-x-auto rounded-lg border border-slate-200">
+                    <table className="w-full text-xs">
+                      <thead className="bg-slate-50 text-slate-500">
+                        <tr>
+                          <th className="px-3 py-2 text-left font-medium">Effective</th>
+                          <th className="px-3 py-2 text-right font-medium">Previous</th>
+                          <th className="px-3 py-2 text-right font-medium">New Rent</th>
+                          <th className="px-3 py-2 text-right font-medium">Change</th>
+                          <th className="px-3 py-2 text-left font-medium">Note</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {renewTarget.escalationHistory!.map((h) => (
+                          <tr key={h.id}>
+                            <td className="px-3 py-2 tabular-nums">{formatDate(h.effectiveDate, db.settings.dateFormat)}</td>
+                            <td className="px-3 py-2 text-right font-mono tabular-nums">{formatBDT(h.previousRent, sym)}</td>
+                            <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums">{formatBDT(h.newRent, sym)}</td>
+                            <td className="px-3 py-2 text-right font-mono text-teal-700 tabular-nums">+{h.percent}%</td>
+                            <td className="px-3 py-2 text-slate-500">{h.note || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
+                <button
+                  type="button"
+                  onClick={() => setRenewTarget(null)}
+                  className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[#0F2342] px-4 py-2 text-xs font-medium text-white hover:bg-[#163059]"
+                >
+                  Apply Renewal &amp; Escalation
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <TenantDirectoryPdfModal
+        open={directoryPdfOpen}
+        tenants={filtered}
+        db={db}
+        scopeLabel={scopeLabel}
+        onClose={() => setDirectoryPdfOpen(false)}
+      />
+
+      {ledgerModalState.open && (
+        <TenantPaymentLedgerPdfModal
+          open={ledgerModalState.open}
+          tenants={filtered}
+          initialTenantId={ledgerModalState.tenantId}
+          db={db}
+          scopeLabel={scopeLabel}
+          onClose={() => setLedgerModalState({ open: false, tenantId: 'ALL' })}
+        />
       )}
     </div>
   );

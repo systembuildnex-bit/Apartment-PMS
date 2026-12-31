@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { CheckCircle2, Download, Mail, MessageCircle, Plus, Printer, X } from 'lucide-react';
-import { ErpDatabase, Payment, PaymentMethod, RentInvoice, UserRole } from '../../types/erp';
+import { ErpDatabase, isAdminRole, Payment, PaymentMethod, RentInvoice, UserRole } from '../../types/erp';
 import { exportCsvTable } from '../../services/exporters';
 import {
   buildWhatsAppLink,
@@ -15,6 +15,7 @@ interface BillingPaymentsViewProps {
   db: ErpDatabase;
   role: UserRole;
   selectedBuildingId: string;
+  waConfigured: boolean;
   onGenerateMonthlyInvoices: (month: string) => void;
   onRecordPayment: (data: {
     invoiceId: string;
@@ -26,8 +27,13 @@ interface BillingPaymentsViewProps {
   }) => void;
   onVerifyPayment: (paymentId: string) => void;
   onOpenReceipt: (payment: Payment) => void;
+  onOpenInvoice: (invoice: RentInvoice) => void;
   onSendInvoiceEmail: (invoice: RentInvoice) => void;
   onSendReceiptEmail: (payment: Payment) => void;
+  onSendInvoiceWhatsApp: (invoice: RentInvoice) => void;
+  onSendReceiptWhatsApp: (payment: Payment) => void;
+  onBulkEmailInvoices: (invoices: RentInvoice[]) => void;
+  onBulkEmailReceipts: (payments: Payment[]) => void;
 }
 
 const INV_COLOR: Record<RentInvoice['status'], string> = {
@@ -41,15 +47,23 @@ export function BillingPaymentsView({
   db,
   role,
   selectedBuildingId,
+  waConfigured,
   onGenerateMonthlyInvoices,
   onRecordPayment,
   onVerifyPayment,
   onOpenReceipt,
+  onOpenInvoice,
   onSendInvoiceEmail,
   onSendReceiptEmail,
+  onSendInvoiceWhatsApp,
+  onSendReceiptWhatsApp,
+  onBulkEmailInvoices,
+  onBulkEmailReceipts,
 }: BillingPaymentsViewProps) {
   const [tab, setTab] = useState<'invoices' | 'payments'>('invoices');
   const [genMonth, setGenMonth] = useState(currentMonthKey());
+  const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
+  const [selectedPaymentIds, setSelectedPaymentIds] = useState<string[]>([]);
   const [payInvoice, setPayInvoice] = useState<RentInvoice | null>(null);
   const [payAmount, setPayAmount] = useState('');
   const [payMethod, setPayMethod] = useState<PaymentMethod>('bKash');
@@ -62,6 +76,15 @@ export function BillingPaymentsView({
 
   const invoices = db.invoices.filter((i) => bFilter(i.buildingId)).sort((a, b) => b.issueDate.localeCompare(a.issueDate));
   const payments = db.payments.filter((p) => bFilter(p.buildingId)).sort((a, b) => b.paymentDate.localeCompare(a.paymentDate));
+
+  const toggleInv = (id: string) =>
+    setSelectedInvoiceIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const toggleAllInv = () =>
+    setSelectedInvoiceIds((prev) => (prev.length === invoices.length ? [] : invoices.map((i) => i.id)));
+  const togglePay = (id: string) =>
+    setSelectedPaymentIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const toggleAllPay = () =>
+    setSelectedPaymentIds((prev) => (prev.length === payments.length ? [] : payments.map((p) => p.id)));
 
   const openPayModal = (inv: RentInvoice) => {
     const due = Math.max(0, inv.totalAmount - inv.paidAmount);
@@ -98,6 +121,30 @@ export function BillingPaymentsView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {tab === 'invoices' && selectedInvoiceIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onBulkEmailInvoices(invoices.filter((i) => selectedInvoiceIds.includes(i.id)));
+                setSelectedInvoiceIds([]);
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-teal-700 px-3 text-xs font-medium text-white hover:bg-teal-800 whitespace-nowrap"
+            >
+              <Mail className="h-3.5 w-3.5" /> Email {selectedInvoiceIds.length} Invoice(s)
+            </button>
+          )}
+          {tab === 'payments' && selectedPaymentIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onBulkEmailReceipts(payments.filter((p) => selectedPaymentIds.includes(p.id)));
+                setSelectedPaymentIds([]);
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-teal-700 px-3 text-xs font-medium text-white hover:bg-teal-800 whitespace-nowrap"
+            >
+              <Mail className="h-3.5 w-3.5" /> Email {selectedPaymentIds.length} Receipt(s)
+            </button>
+          )}
           <input
             type="month"
             value={genMonth}
@@ -131,6 +178,15 @@ export function BillingPaymentsView({
             <table className="w-full text-sm">
               <thead className="bg-slate-50 text-xs text-slate-500">
                 <tr>
+                  <th className="w-9 px-3 py-3 text-left">
+                    <input
+                      type="checkbox"
+                      checked={invoices.length > 0 && selectedInvoiceIds.length === invoices.length}
+                      onChange={toggleAllInv}
+                      aria-label="Select all invoices"
+                      className="rounded border-slate-300"
+                    />
+                  </th>
                   <th className="px-4 py-3 text-left font-medium">Invoice #</th>
                   <th className="px-4 py-3 text-left font-medium">Tenant / Unit</th>
                   <th className="px-4 py-3 text-left font-medium">Month / Due</th>
@@ -150,6 +206,15 @@ export function BillingPaymentsView({
                   const waText = `Rent Invoice ${inv.invoiceNumber}\n${db.settings.companyName}\nMonth: ${formatMonthLabel(inv.month)}\nTotal: ${formatBDT(inv.totalAmount, sym)}\nDue Balance: ${formatBDT(due, sym)}\nDue Date: ${formatDate(inv.dueDate, db.settings.dateFormat)}`;
                   return (
                     <tr key={inv.id} className="hover:bg-slate-50/70">
+                      <td className="px-3 py-3">
+                        <input
+                          type="checkbox"
+                          checked={selectedInvoiceIds.includes(inv.id)}
+                          onChange={() => toggleInv(inv.id)}
+                          aria-label={`Select invoice ${inv.invoiceNumber}`}
+                          className="rounded border-slate-300"
+                        />
+                      </td>
                       <td className="px-4 py-3 font-mono text-xs font-medium text-slate-900">{inv.invoiceNumber}</td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-slate-900">{t?.fullNameEn || '—'}</div>
@@ -176,23 +241,41 @@ export function BillingPaymentsView({
                           )}
                           <button
                             type="button"
+                            onClick={() => onOpenInvoice(inv)}
+                            title="Print / Save Invoice PDF"
+                            className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
+                          >
+                            <Printer className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => onSendInvoiceEmail(inv)}
                             title="Email invoice via Gmail"
                             className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50"
                           >
                             <Mail className="h-3.5 w-3.5" />
                           </button>
-                          {t?.phone && (
-                            <a
-                              href={buildWhatsAppLink(t.phone, waText)}
-                              target="_blank"
-                              rel="noreferrer"
-                              title="Share via WhatsApp"
-                              className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
-                            >
-                              <MessageCircle className="h-3.5 w-3.5" />
-                            </a>
-                          )}
+                          {t?.phone &&
+                            (waConfigured ? (
+                              <button
+                                type="button"
+                                onClick={() => onSendInvoiceWhatsApp(inv)}
+                                title="Send instant WhatsApp invoice reminder"
+                                className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                              </button>
+                            ) : (
+                              <a
+                                href={buildWhatsAppLink(t.phone, waText)}
+                                target="_blank"
+                                rel="noreferrer"
+                                title="Share via WhatsApp"
+                                className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                              </a>
+                            ))}
                         </div>
                       </td>
                     </tr>
@@ -208,6 +291,15 @@ export function BillingPaymentsView({
             <table className="w-full text-sm">
               <thead className="bg-slate-50 text-xs text-slate-500">
                 <tr>
+                  <th className="w-9 px-3 py-3 text-left">
+                    <input
+                      type="checkbox"
+                      checked={payments.length > 0 && selectedPaymentIds.length === payments.length}
+                      onChange={toggleAllPay}
+                      aria-label="Select all receipts"
+                      className="rounded border-slate-300"
+                    />
+                  </th>
                   <th className="px-4 py-3 text-left font-medium">Receipt / TXN</th>
                   <th className="px-4 py-3 text-left font-medium">Tenant / Unit</th>
                   <th className="px-4 py-3 text-left font-medium">Date</th>
@@ -224,6 +316,15 @@ export function BillingPaymentsView({
                   const u = db.units.find((x) => x.id === p.unitId);
                   return (
                     <tr key={p.id} className="hover:bg-slate-50/70">
+                      <td className="px-3 py-3">
+                        <input
+                          type="checkbox"
+                          checked={selectedPaymentIds.includes(p.id)}
+                          onChange={() => togglePay(p.id)}
+                          aria-label={`Select receipt ${p.receiptNumber}`}
+                          className="rounded border-slate-300"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <div className="font-mono text-xs font-semibold text-slate-900">{p.receiptNumber}</div>
                         <div className="font-mono text-[11px] text-slate-400">{p.transactionId}</div>
@@ -252,7 +353,7 @@ export function BillingPaymentsView({
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">
-                          {(role === 'owner' || role === 'accountant') && p.status !== 'Verified' && (
+                          {(isAdminRole(role) || role === 'accountant') && p.status !== 'Verified' && (
                             <button
                               type="button"
                               onClick={() => onVerifyPayment(p.id)}
@@ -277,6 +378,30 @@ export function BillingPaymentsView({
                           >
                             <Mail className="h-3.5 w-3.5" />
                           </button>
+                          {t?.phone &&
+                            (waConfigured ? (
+                              <button
+                                type="button"
+                                onClick={() => onSendReceiptWhatsApp(p)}
+                                title="Send instant WhatsApp rent receipt"
+                                className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                              </button>
+                            ) : (
+                              <a
+                                href={buildWhatsAppLink(
+                                  t.phone,
+                                  `Money Receipt ${p.receiptNumber}\n${db.settings.companyName}\nUnit: ${u?.unitNumber || ''}\nMonth: ${formatMonthLabel(p.month)}\nAmount Received: ${formatBDT(p.amount, sym)}\nRemaining Balance: ${formatBDT(p.remainingBalance, sym)}\nMethod: ${p.method}`
+                                )}
+                                target="_blank"
+                                rel="noreferrer"
+                                title="Share receipt via WhatsApp"
+                                className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                              </a>
+                            ))}
                         </div>
                       </td>
                     </tr>

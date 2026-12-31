@@ -18,6 +18,8 @@ export const ERP_SHEET_TABS = [
   'Notifications',
   'Documents',
   'Accounts',
+  'Transfers',
+  'RoleAssignments',
   'AuditLogs',
   'Settings',
 ] as const;
@@ -200,6 +202,8 @@ export async function syncDatabaseToSheet(
     { range: 'Notifications!A1', values: tableToRows(db.notifications) },
     { range: 'Documents!A1', values: tableToRows(db.documents) },
     { range: 'Accounts!A1', values: tableToRows(db.accounts) },
+    { range: 'Transfers!A1', values: tableToRows(db.transfers || []) },
+    { range: 'RoleAssignments!A1', values: tableToRows(db.roleAssignments || []) },
     { range: 'AuditLogs!A1', values: tableToRows(db.auditLogs) },
     { range: 'Settings!A1', values: tableToRows([{ ...db.settings, lastSheetSync: syncedAt }]) },
   ];

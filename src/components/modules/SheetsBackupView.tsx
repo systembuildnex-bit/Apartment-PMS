@@ -24,6 +24,7 @@ import { downloadBlob } from '../../utils/format';
 interface SheetsBackupViewProps {
   db: ErpDatabase;
   syncBusy: boolean;
+  autoSyncStatus?: 'idle' | 'syncing' | 'error';
   onUpdateSettings: (patch: Partial<ErpDatabase['settings']>) => void;
   onCreateWorkbook: () => void;
   onSyncToSheets: () => void;
@@ -38,6 +39,7 @@ interface SheetsBackupViewProps {
 export function SheetsBackupView({
   db,
   syncBusy,
+  autoSyncStatus = 'idle',
   onUpdateSettings,
   onCreateWorkbook,
   onSyncToSheets,
@@ -142,6 +144,24 @@ export function SheetsBackupView({
           >
             <CloudDownload className="h-3.5 w-3.5" /> Restore from Sheets
           </button>
+
+          <label className="ml-auto inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(db.settings.autoSyncEnabled)}
+              disabled={!db.settings.googleSheetId}
+              onChange={(e) => onUpdateSettings({ autoSyncEnabled: e.target.checked })}
+              className="rounded border-slate-300"
+            />
+            <span>
+              Auto-sync changes automatically
+              {db.settings.autoSyncEnabled && db.settings.googleSheetId && (
+                <span className={`ml-1.5 font-normal ${autoSyncStatus === 'error' ? 'text-red-700' : 'text-teal-700'}`}>
+                  ({autoSyncStatus === 'syncing' ? 'Syncing...' : autoSyncStatus === 'error' ? 'Paused on error' : 'On'})
+                </span>
+              )}
+            </span>
+          </label>
         </div>
       </section>
 
@@ -297,6 +317,8 @@ export function SheetsBackupView({
               ['Salaries', () => exportCsvTable(db.salaries, 'salaries')],
               ['Expenses', () => exportCsvTable(db.expenses, 'expenses')],
               ['Maintenance', () => exportCsvTable(db.maintenance, 'maintenance')],
+              ['Transfers', () => exportCsvTable(db.transfers || [], 'transfers')],
+              ['Role Assignments', () => exportCsvTable(db.roleAssignments || [], 'role_assignments')],
               ['Audit Logs', () => exportCsvTable(db.auditLogs, 'audit_logs')],
             ].map(([label, fn]) => (
               <button

@@ -31,6 +31,8 @@ export function exportFullExcelWorkbook(db: ErpDatabase): void {
     ['Notifications', db.notifications],
     ['Documents', db.documents],
     ['Accounts', db.accounts],
+    ['Transfers', db.transfers || []],
+    ['RoleAssignments', db.roleAssignments || []],
     ['AuditLogs', db.auditLogs],
     ['Settings', [db.settings]],
   ];

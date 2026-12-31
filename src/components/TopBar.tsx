@@ -6,6 +6,9 @@ interface TopBarProps {
   section: NavSection;
   lang: Language;
   role: UserRole;
+  roleLocked?: boolean;
+  autoSyncEnabled?: boolean;
+  autoSyncStatus?: 'idle' | 'syncing' | 'error';
   buildings: Building[];
   selectedBuildingId: string;
   userEmail: string;
@@ -21,6 +24,9 @@ export function TopBar({
   section,
   lang,
   role,
+  roleLocked = false,
+  autoSyncEnabled = false,
+  autoSyncStatus = 'idle',
   buildings,
   selectedBuildingId,
   userEmail,
@@ -32,6 +38,7 @@ export function TopBar({
   onSignOut,
 }: TopBarProps) {
   const showBuildingFilter = role !== 'tenant' && section !== 'settings' && section !== 'sheets_backup';
+  const buildingLocked = roleLocked && (role === 'manager' || role === 'caretaker');
 
   return (
     <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6 no-print">
@@ -52,14 +59,34 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        {autoSyncEnabled && (
+          <span
+            className={`hidden xl:inline text-[11px] font-medium whitespace-nowrap ${
+              autoSyncStatus === 'error'
+                ? 'text-red-700'
+                : autoSyncStatus === 'syncing'
+                ? 'text-teal-700'
+                : 'text-slate-500'
+            }`}
+          >
+            {autoSyncStatus === 'syncing'
+              ? 'Syncing to Sheets...'
+              : autoSyncStatus === 'error'
+              ? 'Auto-sync paused'
+              : 'Auto-sync on'}
+          </span>
+        )}
+
         {showBuildingFilter && (
           <select
             value={selectedBuildingId}
+            disabled={buildingLocked}
             onChange={(e) => onChangeBuilding(e.target.value)}
             aria-label="Filter by building"
-            className="hidden md:block h-9 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-700 focus:border-teal-600 focus:outline-none"
+            title={buildingLocked ? 'Locked to your assigned building' : 'Filter by building'}
+            className="hidden md:block h-9 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-700 focus:border-teal-600 focus:outline-none disabled:opacity-75 disabled:cursor-not-allowed"
           >
-            <option value="ALL">{tr(lang, 'allBuildings')}</option>
+            {!buildingLocked && <option value="ALL">{tr(lang, 'allBuildings')}</option>}
             {buildings
               .filter((b) => !b.archived)
               .map((b) => (
@@ -72,11 +99,14 @@ export function TopBar({
 
         <select
           value={role}
+          disabled={roleLocked}
           onChange={(e) => onChangeRole(e.target.value as UserRole)}
           aria-label={tr(lang, 'roleLabel')}
-          className="hidden sm:block h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:border-teal-600 focus:outline-none"
+          title={roleLocked ? 'Role locked to your signed-in account' : tr(lang, 'roleLabel')}
+          className="hidden sm:block h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:border-teal-600 focus:outline-none disabled:bg-slate-50 disabled:opacity-80 disabled:cursor-not-allowed"
         >
-          <option value="owner">{tr(lang, 'owner')}</option>
+          <option value="super_admin">{tr(lang, 'super_admin')}</option>
+          <option value="function_admin">{tr(lang, 'function_admin')}</option>
           <option value="manager">{tr(lang, 'manager')}</option>
           <option value="caretaker">{tr(lang, 'caretaker')}</option>
           <option value="accountant">{tr(lang, 'accountant')}</option>

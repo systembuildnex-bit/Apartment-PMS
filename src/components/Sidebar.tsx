@@ -13,6 +13,7 @@ import {
   FileSpreadsheet,
   Settings,
   UserCircle2,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import { Language, NavSection, UserRole } from '../types/erp';
@@ -24,12 +25,13 @@ interface SidebarProps {
   lang: Language;
   companyName: string;
   mobileOpen: boolean;
+  pendingRegistrationsCount?: number;
   onSelect: (section: NavSection) => void;
   onCloseMobile: () => void;
 }
 
 const ROLE_ALLOWED_SECTIONS: Record<UserRole, NavSection[]> = {
-  owner: [
+  super_admin: [
     'dashboard',
     'buildings',
     'tenants',
@@ -42,6 +44,23 @@ const ROLE_ALLOWED_SECTIONS: Record<UserRole, NavSection[]> = {
     'accounting',
     'documents',
     'sheets_backup',
+    'users',
+    'settings',
+  ],
+  function_admin: [
+    'dashboard',
+    'buildings',
+    'tenants',
+    'billing',
+    'dues',
+    'utilities',
+    'staff',
+    'expenses',
+    'maintenance',
+    'accounting',
+    'documents',
+    'sheets_backup',
+    'users',
     'settings',
   ],
   manager: [
@@ -75,11 +94,21 @@ const NAV_ITEMS: { id: NavSection; icon: typeof LayoutDashboard; group: 'main' |
   { id: 'accounting', icon: BarChart3, group: 'admin' },
   { id: 'documents', icon: FolderLock, group: 'admin' },
   { id: 'sheets_backup', icon: FileSpreadsheet, group: 'admin' },
+  { id: 'users', icon: ShieldCheck, group: 'admin' },
   { id: 'settings', icon: Settings, group: 'admin' },
   { id: 'tenant_portal', icon: UserCircle2, group: 'main' },
 ];
 
-export function Sidebar({ active, role, lang, companyName, mobileOpen, onSelect, onCloseMobile }: SidebarProps) {
+export function Sidebar({
+  active,
+  role,
+  lang,
+  companyName,
+  mobileOpen,
+  pendingRegistrationsCount = 0,
+  onSelect,
+  onCloseMobile,
+}: SidebarProps) {
   const allowed = ROLE_ALLOWED_SECTIONS[role];
   const items = NAV_ITEMS.filter((i) => allowed.includes(i.id));
 
@@ -93,6 +122,7 @@ export function Sidebar({ active, role, lang, companyName, mobileOpen, onSelect,
           {groupItems.map((item) => {
             const Icon = item.icon;
             const isActive = active === item.id;
+            const showPending = item.id === 'users' && role === 'super_admin' && pendingRegistrationsCount > 0;
             return (
               <button
                 key={item.id}
@@ -108,7 +138,12 @@ export function Sidebar({ active, role, lang, companyName, mobileOpen, onSelect,
                 }`}
               >
                 <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-teal-300' : 'text-slate-400'}`} />
-                <span className="truncate">{tr(lang, item.id)}</span>
+                <span className="truncate flex-1">{tr(lang, item.id)}</span>
+                {showPending && (
+                  <span className="shrink-0 rounded-md bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-950 tabular-nums">
+                    {pendingRegistrationsCount}
+                  </span>
+                )}
               </button>
             );
           })}

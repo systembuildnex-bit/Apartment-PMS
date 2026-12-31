@@ -7,12 +7,26 @@ import { buildWhatsAppLink, currentMonthKey, formatBDT, formatDate, formatMonthL
 interface DuesViewProps {
   db: ErpDatabase;
   selectedBuildingId: string;
+  waConfigured: boolean;
   onApplyLateFee: (invoiceId: string) => void;
   onSendReminderEmail: (invoice: RentInvoice) => void;
+  onBulkSendReminders: (invoices: RentInvoice[]) => void;
+  onSendReminderWhatsApp: (invoice: RentInvoice) => void;
+  onBulkSendWhatsAppReminders: (invoices: RentInvoice[]) => void;
 }
 
-export function DuesView({ db, selectedBuildingId, onApplyLateFee, onSendReminderEmail }: DuesViewProps) {
+export function DuesView({
+  db,
+  selectedBuildingId,
+  waConfigured,
+  onApplyLateFee,
+  onSendReminderEmail,
+  onBulkSendReminders,
+  onSendReminderWhatsApp,
+  onBulkSendWhatsAppReminders,
+}: DuesViewProps) {
   const [filterMode, setFilterMode] = useState<'ALL' | 'CURRENT' | 'PREVIOUS' | 'OVERDUE'>('ALL');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const sym = db.settings.currencySymbol;
   const activeMonth = currentMonthKey();
 
@@ -116,13 +130,39 @@ export function DuesView({ db, selectedBuildingId, onApplyLateFee, onSendReminde
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          onClick={() => exportCsvTable(openInvoices, 'outstanding_dues')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <Download className="h-3.5 w-3.5" /> Export Dues CSV
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedIds.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onBulkSendReminders(openInvoices.filter((i) => selectedIds.includes(i.id)));
+                  setSelectedIds([]);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F2342] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#163059]"
+              >
+                <Mail className="h-3.5 w-3.5" /> Email {selectedIds.length} Reminder(s)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onBulkSendWhatsAppReminders(openInvoices.filter((i) => selectedIds.includes(i.id)));
+                  setSelectedIds([]);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-teal-800"
+              >
+                <MessageCircle className="h-3.5 w-3.5" /> WhatsApp {selectedIds.length} Reminder(s)
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => exportCsvTable(openInvoices, 'outstanding_dues')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <Download className="h-3.5 w-3.5" /> Export Dues CSV
+          </button>
+        </div>
       </div>
 
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
@@ -130,6 +170,19 @@ export function DuesView({ db, selectedBuildingId, onApplyLateFee, onSendReminde
           <table className="w-full text-sm">
             <thead className="bg-slate-50 text-xs text-slate-500">
               <tr>
+                <th className="w-9 px-3 py-3 text-left">
+                  <input
+                    type="checkbox"
+                    checked={openInvoices.length > 0 && selectedIds.length === openInvoices.length}
+                    onChange={() =>
+                      setSelectedIds((prev) =>
+                        prev.length === openInvoices.length ? [] : openInvoices.map((i) => i.id)
+                      )
+                    }
+                    aria-label="Select all open invoices"
+                    className="rounded border-slate-300"
+                  />
+                </th>
                 <th className="px-4 py-3 text-left font-medium">Invoice</th>
                 <th className="px-4 py-3 text-left font-medium">Tenant / Flat</th>
                 <th className="px-4 py-3 text-left font-medium">Due Date</th>
@@ -148,6 +201,19 @@ export function DuesView({ db, selectedBuildingId, onApplyLateFee, onSendReminde
                 const waText = `Payment Reminder — ${db.settings.companyName}\nInvoice: ${inv.invoiceNumber} (${formatMonthLabel(inv.month)})\nOutstanding Balance: ${formatBDT(bal, sym)}\nDue Date: ${formatDate(inv.dueDate, db.settings.dateFormat)}\nPlease clear at your earliest convenience.`;
                 return (
                   <tr key={inv.id} className="hover:bg-slate-50/70">
+                    <td className="px-3 py-3">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.includes(inv.id)}
+                        onChange={() =>
+                          setSelectedIds((prev) =>
+                            prev.includes(inv.id) ? prev.filter((x) => x !== inv.id) : [...prev, inv.id]
+                          )
+                        }
+                        aria-label={`Select invoice ${inv.invoiceNumber}`}
+                        className="rounded border-slate-300"
+                      />
+                    </td>
                     <td className="px-4 py-3 font-mono text-xs font-medium text-slate-900">{inv.invoiceNumber}</td>
                     <td className="px-4 py-3">
                       <div className="font-medium text-slate-900">{t?.fullNameEn || '—'}</div>
@@ -183,17 +249,27 @@ export function DuesView({ db, selectedBuildingId, onApplyLateFee, onSendReminde
                         >
                           <Mail className="h-3.5 w-3.5" />
                         </button>
-                        {t?.phone && (
-                          <a
-                            href={buildWhatsAppLink(t.phone, waText)}
-                            target="_blank"
-                            rel="noreferrer"
-                            title="Send WhatsApp reminder"
-                            className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
-                          >
-                            <MessageCircle className="h-3.5 w-3.5" />
-                          </a>
-                        )}
+                        {t?.phone &&
+                          (waConfigured ? (
+                            <button
+                              type="button"
+                              onClick={() => onSendReminderWhatsApp(inv)}
+                              title="Send instant WhatsApp Cloud API reminder"
+                              className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                            </button>
+                          ) : (
+                            <a
+                              href={buildWhatsAppLink(t.phone, waText)}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="Send WhatsApp reminder (configure Cloud API in Settings for instant send)"
+                              className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                            </a>
+                          ))}
                       </div>
                     </td>
                   </tr>
@@ -201,7 +277,7 @@ export function DuesView({ db, selectedBuildingId, onApplyLateFee, onSendReminde
               })}
               {!openInvoices.length && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-sm text-slate-500">
+                  <td colSpan={8} className="px-4 py-10 text-center text-sm text-slate-500">
                     No outstanding dues match this filter.
                   </td>
                 </tr>

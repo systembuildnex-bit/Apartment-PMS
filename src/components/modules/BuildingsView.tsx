@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Building2, Plus, Pencil, Archive, Trash2, X } from 'lucide-react';
-import { Building, BuildingType, ErpDatabase, Unit, UnitStatus, UserRole } from '../../types/erp';
+import { Building, BuildingType, ErpDatabase, isAdminRole, Unit, UnitStatus, UserRole } from '../../types/erp';
 import { formatBDT, generateId, todayISO } from '../../utils/format';
 
 interface BuildingsViewProps {
@@ -74,8 +74,8 @@ export function BuildingsView({
   const [unitStatusFilter, setUnitStatusFilter] = useState<string>('ALL');
   const [showArchived, setShowArchived] = useState(false);
 
-  const canManageBuildings = role === 'owner';
-  const canManageUnits = role === 'owner' || role === 'manager';
+  const canManageBuildings = isAdminRole(role);
+  const canManageUnits = isAdminRole(role) || role === 'manager';
   const sym = db.settings.currencySymbol;
 
   const visibleBuildings = db.buildings.filter((b) => {

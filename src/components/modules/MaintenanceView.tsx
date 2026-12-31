@@ -1,18 +1,21 @@
 import { useState } from 'react';
-import { Plus, X } from 'lucide-react';
+import { MessageCircle, Plus, X } from 'lucide-react';
 import {
   ErpDatabase,
   MaintenanceCategory,
   MaintenanceRequest,
   MaintenanceStatus,
 } from '../../types/erp';
-import { formatDate, generateId, generateSeqNumber, todayISO } from '../../utils/format';
+import { buildWhatsAppLink, formatDate, generateId, generateSeqNumber, todayISO } from '../../utils/format';
+import { getActiveWhatsAppTemplate, renderWhatsAppTemplate } from '../../utils/whatsappTemplates';
 
 interface MaintenanceViewProps {
   db: ErpDatabase;
   selectedBuildingId: string;
+  waConfigured: boolean;
   onSaveTicket: (ticket: MaintenanceRequest) => void;
   onUpdateTicketStatus: (id: string, status: MaintenanceStatus) => void;
+  onSendMaintenanceWhatsApp: (ticket: MaintenanceRequest) => void;
 }
 
 const CATEGORIES: MaintenanceCategory[] = [
@@ -39,8 +42,10 @@ const STATUSES: MaintenanceStatus[] = [
 export function MaintenanceView({
   db,
   selectedBuildingId,
+  waConfigured,
   onSaveTicket,
   onUpdateTicketStatus,
+  onSendMaintenanceWhatsApp,
 }: MaintenanceViewProps) {
   const [adding, setAdding] = useState<MaintenanceRequest | null>(null);
   const rows = db.maintenance.filter((m) => selectedBuildingId === 'ALL' || m.buildingId === selectedBuildingId);
@@ -118,15 +123,60 @@ export function MaintenanceView({
                       {formatDate(m.updatedAt, db.settings.dateFormat)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <select
-                        value={m.status}
-                        onChange={(e) => onUpdateTicketStatus(m.id, e.target.value as MaintenanceStatus)}
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
-                      >
-                        {STATUSES.map((s) => (
-                          <option key={s} value={s}>{s}</option>
-                        ))}
-                      </select>
+                      <div className="inline-flex items-center gap-1.5">
+                        <select
+                          value={m.status}
+                          onChange={(e) => onUpdateTicketStatus(m.id, e.target.value as MaintenanceStatus)}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                        >
+                          {STATUSES.map((s) => (
+                            <option key={s} value={s}>{s}</option>
+                          ))}
+                        </select>
+                        {(() => {
+                          const t = db.tenants.find((x) => x.id === m.tenantId);
+                          if (!t?.phone) return null;
+                          if (waConfigured) {
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onSendMaintenanceWhatsApp(m)}
+                                title="Send WhatsApp maintenance update"
+                                className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                              </button>
+                            );
+                          }
+                          const tpl = getActiveWhatsAppTemplate(
+                            db.settings.whatsappTemplates,
+                            'maintenance_update'
+                          );
+                          const msg = renderWhatsAppTemplate(tpl.body, {
+                            companyName: db.settings.companyName,
+                            tenantName: t.fullNameEn,
+                            buildingName: b?.name || '',
+                            unitNumber: u?.unitNumber || '',
+                            ticketNumber: m.ticketNumber,
+                            issueTitle: m.title,
+                            category: m.category,
+                            status: m.status,
+                            assignedTo: m.assignedTo,
+                            updatedAt: formatDate(m.updatedAt, db.settings.dateFormat),
+                          });
+                          return (
+                            <a
+                              href={buildWhatsAppLink(t.phone, msg)}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="Send WhatsApp maintenance update"
+                              className="rounded-md border border-teal-200 bg-teal-50 p-1.5 text-teal-700 hover:bg-teal-100"
+                            >
+                              <MessageCircle className="h-3.5 w-3.5" />
+                            </a>
+                          );
+                        })()}
+                      </div>
                     </td>
                   </tr>
                 );

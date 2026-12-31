@@ -6,15 +6,19 @@ import { buildWhatsAppLink, daysUntil, formatDate, generateId, todayISO } from '
 interface DocumentsNotificationsViewProps {
   db: ErpDatabase;
   selectedBuildingId: string;
+  waConfigured: boolean;
   onSaveDocument: (doc: DocumentRecord) => void;
   onSendCustomEmail: (to: string, subject: string, body: string, recipientName: string) => void;
+  onSendCustomWhatsApp: (phone: string, subject: string, body: string, recipientName: string) => void;
 }
 
 export function DocumentsNotificationsView({
   db,
   selectedBuildingId,
+  waConfigured,
   onSaveDocument,
   onSendCustomEmail,
+  onSendCustomWhatsApp,
 }: DocumentsNotificationsViewProps) {
   const [tab, setTab] = useState<'documents' | 'notifications'>('documents');
   const [addingDoc, setAddingDoc] = useState<DocumentRecord | null>(null);
@@ -166,17 +170,35 @@ export function DocumentsNotificationsView({
               >
                 <Mail className="h-3.5 w-3.5" /> Send via Gmail
               </button>
-              <a
-                href={buildWhatsAppLink(
-                  db.tenants.find((x) => x.email === emailTo)?.phone || db.settings.ownerPhone,
-                  `${emailSubject}\n\n${emailBody}`
-                )}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs font-medium text-teal-800 hover:bg-teal-100"
-              >
-                <MessageCircle className="h-3.5 w-3.5" /> WhatsApp
-              </a>
+              {waConfigured ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const t = db.tenants.find((x) => x.email === emailTo);
+                    onSendCustomWhatsApp(
+                      t?.phone || db.settings.ownerPhone,
+                      emailSubject,
+                      emailBody,
+                      t?.fullNameEn || emailTo
+                    );
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs font-medium text-teal-800 hover:bg-teal-100"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" /> Send WhatsApp
+                </button>
+              ) : (
+                <a
+                  href={buildWhatsAppLink(
+                    db.tenants.find((x) => x.email === emailTo)?.phone || db.settings.ownerPhone,
+                    `${emailSubject}\n\n${emailBody}`
+                  )}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-3 py-2 text-xs font-medium text-teal-800 hover:bg-teal-100"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" /> WhatsApp
+                </a>
+              )}
             </div>
           </div>
 

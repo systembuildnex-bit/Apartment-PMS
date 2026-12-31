@@ -1,12 +1,14 @@
 import { useState } from 'react';
-import { CheckCircle2, Download, Plus, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Download, Plus, Printer, X, XCircle } from 'lucide-react';
 import {
   Employee,
   EmployeeRole,
   ErpDatabase,
   Expense,
   ExpenseCategory,
+  isAdminRole,
   PaymentMethod,
+  SalaryRecord,
   UserRole,
 } from '../../types/erp';
 import { exportCsvTable } from '../../services/exporters';
@@ -26,6 +28,7 @@ interface StaffViewProps {
   onSaveEmployee: (emp: Employee) => void;
   onGenerateSalaries: (month: string) => void;
   onPaySalary: (salaryId: string, method: PaymentMethod) => void;
+  onOpenPayslip: (salary: SalaryRecord) => void;
 }
 
 const EMP_ROLES: EmployeeRole[] = [
@@ -38,7 +41,7 @@ const EMP_ROLES: EmployeeRole[] = [
   'Other Staff',
 ];
 
-export function StaffView({ db, selectedBuildingId, onSaveEmployee, onGenerateSalaries, onPaySalary }: StaffViewProps) {
+export function StaffView({ db, selectedBuildingId, onSaveEmployee, onGenerateSalaries, onPaySalary, onOpenPayslip }: StaffViewProps) {
   const [tab, setTab] = useState<'employees' | 'salaries'>('employees');
   const [salMonth, setSalMonth] = useState(currentMonthKey());
   const [adding, setAdding] = useState<Employee | null>(null);
@@ -199,15 +202,24 @@ export function StaffView({ db, selectedBuildingId, onSaveEmployee, onGenerateSa
                         {s.receiptNumber ? <div className="font-mono text-[10px] font-normal text-slate-400">{s.receiptNumber}</div> : null}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        {s.status !== 'Paid' && (
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => onPaySalary(s.id, 'Bank Transfer')}
-                            className="rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800"
+                            onClick={() => onOpenPayslip(s)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                           >
-                            Pay Salary
+                            <Printer className="h-3.5 w-3.5" /> Payslip
                           </button>
-                        )}
+                          {s.status !== 'Paid' && (
+                            <button
+                              type="button"
+                              onClick={() => onPaySalary(s.id, 'Bank Transfer')}
+                              className="rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800"
+                            >
+                              Pay Salary
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -377,9 +389,9 @@ export function ExpensesView({ db, role, selectedBuildingId, onSaveExpense, onUp
                 date: todayISO(),
                 amount: 0,
                 method: 'Bank Transfer',
-                approvalStatus: role === 'owner' ? 'Approved' : 'Pending',
-                submittedBy: role === 'owner' ? db.settings.ownerName : 'Building Manager',
-                approvedBy: role === 'owner' ? db.settings.ownerName : undefined,
+                approvalStatus: isAdminRole(role) ? 'Approved' : 'Pending',
+                submittedBy: isAdminRole(role) ? db.settings.ownerName : 'Building Manager',
+                approvedBy: isAdminRole(role) ? db.settings.ownerName : undefined,
               })
             }
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F2342] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#163059]"
@@ -400,7 +412,7 @@ export function ExpensesView({ db, role, selectedBuildingId, onSaveExpense, onUp
                 <th className="px-4 py-3 text-left font-medium">Date</th>
                 <th className="px-4 py-3 text-right font-medium">Amount</th>
                 <th className="px-4 py-3 text-left font-medium">Approval</th>
-                {role === 'owner' && <th className="px-4 py-3 text-right font-medium">Action</th>}
+                {isAdminRole(role) && <th className="px-4 py-3 text-right font-medium">Action</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -430,7 +442,7 @@ export function ExpensesView({ db, role, selectedBuildingId, onSaveExpense, onUp
                     }`}>
                       {e.approvalStatus}
                     </td>
-                    {role === 'owner' && (
+                    {isAdminRole(role) && (
                       <td className="px-4 py-3 text-right">
                         {e.approvalStatus === 'Pending' && (
                           <div className="inline-flex items-center gap-1">
